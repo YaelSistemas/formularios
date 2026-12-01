@@ -237,10 +237,21 @@ Route::middleware(['auth:sanctum', 'perm:admin.panel.view'])
 
         // ---------------- CONTROL DE ACCESO / TURNOS ----------------
 
+        // Reasignación masiva de turnos
+        Route::post('/turnos/reasignacion/previsualizar', [TurnosController::class, 'previsualizarReasignacion'])
+            ->middleware(['perm:turnos.edit', 'perm:usuarios.edit']);
+
+        Route::post('/turnos/reasignacion/aplicar', [TurnosController::class, 'reasignarMasivamente'])
+            ->middleware(['perm:turnos.edit', 'perm:usuarios.edit']);
+
         Route::get('/turnos', [TurnosController::class, 'index'])
             ->middleware('perm:turnos.view');
         
         // Historial de Turnos
+        Route::get('/turnos/{turno}/horario-semanal', [TurnosController::class, 'horarioSemanal'])
+            ->middleware('perm:turnos.view');
+        Route::put('/turnos/{turno}/horario-semanal', [TurnosController::class, 'guardarHorarioSemanal'])
+            ->middleware('perm:turnos.edit');
         Route::get('/turnos/{turno}/history', [TurnosController::class, 'history'])
             ->middleware('perm:turnos.view');
         
@@ -251,6 +262,10 @@ Route::middleware(['auth:sanctum', 'perm:admin.panel.view'])
             ->middleware('perm:turnos.create');
 
         Route::put('/turnos/{turno}', [TurnosController::class, 'update'])
+            ->middleware('perm:turnos.edit');
+
+        // Retiro controlado de turnos
+        Route::post('/turnos/{turno}/retirar', [TurnosController::class, 'retirar'])
             ->middleware('perm:turnos.edit');
 
         Route::delete('/turnos/{turno}', [TurnosController::class, 'destroy'])

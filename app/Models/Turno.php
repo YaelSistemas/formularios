@@ -9,6 +9,7 @@ class Turno extends Model
 {
     protected $fillable = [
         'nombre',
+        'nombre_historico',
         'descripcion',
         'hora_inicio',
         'hora_fin',
@@ -53,5 +54,4 @@ class Turno extends Model
             UserControlAcceso::class
         );
     }
-
 }

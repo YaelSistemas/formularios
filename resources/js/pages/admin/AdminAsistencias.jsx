@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
   apiGet,
-  apiPut,
   apiDelete,
 } from "../../services/api";
 
@@ -126,6 +125,77 @@ function HoraReprosisa({ value, empresaLaboral }) {
   );
 }
 
+// Presentación de fechas civiles devueltas por Laravel (sin zona horaria).
+function obtenerFechaHoraAsistencia(value, empresaLaboral = null) {
+  if (!value) return null;
+
+  const match = String(value).match(
+    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/
+  );
+  if (!match) return null;
+
+  const [anio, mes, dia, hora, minuto, segundo] = match.slice(1).map(Number);
+  const fecha = new Date(Date.UTC(anio, mes - 1, dia, hora, minuto, segundo));
+  if (!Number.isFinite(fecha.getTime())) return null;
+
+  // UTC se usa únicamente para operar sobre la fecha civil, no para convertirla.
+  if (esEmpresaReprosisa(empresaLaboral)) {
+    fecha.setUTCHours(fecha.getUTCHours() - 1);
+  }
+
+  const iso = fecha.toISOString();
+  return {
+    fecha: iso.slice(0, 10),
+    hora: iso.slice(11, 19),
+    dia: Math.floor(fecha.getTime() / 86400000),
+  };
+}
+
+function HoraAsistenciaConFecha({
+  value,
+  horaEntrada = null,
+  empresaLaboral = null,
+  mostrarFecha = false,
+}) {
+  if (!value) return "—";
+
+  const reprosisa = esEmpresaReprosisa(empresaLaboral);
+  const horario = obtenerFechaHoraAsistencia(value, empresaLaboral);
+  const entrada = obtenerFechaHoraAsistencia(horaEntrada, empresaLaboral);
+  const horarioCdmx = obtenerFechaHoraAsistencia(value);
+
+  if (!horario) {
+    return <HoraReprosisa value={value} empresaLaboral={empresaLaboral} />;
+  }
+
+  const diasDiferencia = entrada ? horario.dia - entrada.dia : 0;
+  const fechaDiferente = diasDiferencia !== 0;
+
+  return (
+    <div style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 3, whiteSpace: "nowrap" }}>
+      <span>{horario.hora}</span>
+      {(mostrarFecha || fechaDiferente) && (
+        <span style={{ fontSize: 11, fontWeight: 700, color: fechaDiferente ? "#b45309" : "#64748b" }}>
+          {formatDate(horario.fecha)}
+        </span>
+      )}
+      {diasDiferencia > 0 && (
+        <span style={{ fontSize: 10, fontWeight: 700, color: "#b45309", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 6, padding: "2px 6px" }}>
+          +{diasDiferencia} {diasDiferencia === 1 ? "día" : "días"}
+        </span>
+      )}
+      {reprosisa && horarioCdmx && (
+        <span style={{ color: "#64748b", fontSize: 10, fontWeight: 400 }}>
+          {mostrarFecha || fechaDiferente || horarioCdmx.fecha !== horario.fecha
+            ? `${formatDate(horarioCdmx.fecha)} `
+            : ""}
+          {horarioCdmx.hora} CDMX
+        </span>
+      )}
+    </div>
+  );
+}
+
 function formatSeconds(value) {
   if (value === null || value === undefined || value === "") {
     return "—";
@@ -144,6 +214,43 @@ function formatSeconds(value) {
     String(minutes).padStart(2, "0"),
     String(seconds).padStart(2, "0"),
   ].join(":");
+}
+
+
+function obtenerResumenTiempo(asistencia) {
+  if (!asistencia?.hora_salida) {
+    return {
+      adicional: null,
+      comidaAsignada: null,
+      comidaNoRegistrada: false,
+      comidaIncompleta: false,
+    };
+  }
+
+  // El servidor aplica la regla correspondiente a la fecha de jornada.
+  // El mismo indicador alimenta listado, detalle, Excel y PDF.
+  const valorAdicional = asistencia.segundos_adicionales;
+  const adicional = valorAdicional === null || valorAdicional === undefined
+    ? null
+    : Number(valorAdicional);
+
+  const minutosComida =
+    asistencia.turno_minutos_comida_snapshot ?? asistencia.turno?.minutos_comida;
+  const comidaAsignada = minutosComida === null || minutosComida === undefined
+    ? null
+    : Math.max(0, Number(minutosComida) * 60);
+
+  const inicioComida = Boolean(asistencia.hora_inicio_comida);
+  const finComida = Boolean(asistencia.hora_fin_comida);
+
+  return {
+    adicional: Number.isFinite(adicional) ? adicional : null,
+    comidaAsignada: Number.isFinite(comidaAsignada) ? comidaAsignada : null,
+    comidaNoRegistrada:
+      comidaAsignada > 0 && !inicioComida && !finComida,
+    comidaIncompleta:
+      comidaAsignada > 0 && inicioComida !== finComida,
+  };
 }
 
 
@@ -1069,7 +1176,10 @@ export default function AdminAsistencias() {
     setMostrarFotoDetalle(false);
   }
 
+  const [confirmacionFuturos, setConfirmacionFuturos] = useState(null);
+
   function openEdit(row) {
+    setConfirmacionFuturos(null);
     if (!row?.id) {
       return;
     }
@@ -1078,35 +1188,14 @@ export default function AdminAsistencias() {
   
     setEditItem(row);
   
+    const fecha = String(row.fecha).slice(0, 10);
+    const momento = (value) => value ? String(value).slice(0, 19).replace(" ", "T") : "";
     setEditForm({
-      fecha:
-        row.fecha
-          ? String(row.fecha).slice(0, 10)
-          : "",
-  
-      hora_entrada:
-        row.hora_entrada
-          ? formatTime(row.hora_entrada)
-          : "",
-  
-      hora_inicio_comida:
-        row.hora_inicio_comida
-          ? formatTime(
-              row.hora_inicio_comida
-            )
-          : "",
-  
-      hora_fin_comida:
-        row.hora_fin_comida
-          ? formatTime(
-              row.hora_fin_comida
-            )
-          : "",
-  
-      hora_salida:
-        row.hora_salida
-          ? formatTime(row.hora_salida)
-          : "",
+      fecha,
+      hora_entrada: momento(row.hora_entrada).slice(11, 19),
+      hora_inicio_comida: momento(row.hora_inicio_comida),
+      hora_fin_comida: momento(row.hora_fin_comida),
+      hora_salida: momento(row.hora_salida),
     });
   }
 
@@ -1364,13 +1453,14 @@ export default function AdminAsistencias() {
       key,
       value
     ) {
+      if (editLoading || confirmacionFuturos) return;
       setEditForm((prev) => ({
         ...prev,
         [key]: value,
       }));
     }
   
-    async function saveEdit() {
+    async function saveEdit(confirmado = false) {
     if (
       !editItem?.id ||
       editLoading
@@ -1385,6 +1475,12 @@ export default function AdminAsistencias() {
       return;
     }
   
+    // La fecha de una asistencia es histórica y no se puede trasladar.
+    if (editForm.fecha !== String(editItem.fecha).slice(0, 10)) {
+      setEditError("No se puede modificar la fecha de una asistencia existente.");
+      return;
+    }
+
     if (!editForm.hora_entrada) {
       setEditError(
         "La hora de entrada es obligatoria."
@@ -1396,33 +1492,41 @@ export default function AdminAsistencias() {
     setEditError("");
   
     try {
-      await apiPut(
-        `/admin/asistencias/${editItem.id}`,
-        {
-          fecha:
-            editForm.fecha,
-  
-          hora_entrada:
-            editForm.hora_entrada,
-  
-          hora_inicio_comida:
-            editForm.hora_inicio_comida ||
-            null,
-  
-          hora_fin_comida:
-            editForm.hora_fin_comida ||
-            null,
-  
-          hora_salida:
-            editForm.hora_salida ||
-            null,
-        }
-      );
+      const respuesta = await fetch(`/api/admin/asistencias/${editItem.id}`, {
+        method: "PUT",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${localStorage.getItem("token")}`,
+        },
+        body: JSON.stringify({
+          confirmar_horarios_futuros: confirmado === true,
+          fecha: String(editItem.fecha).slice(0, 10),
+
+          hora_entrada: editForm.hora_entrada.length === 5 ? `${editForm.hora_entrada}:00` : editForm.hora_entrada,
+          hora_inicio_comida: editForm.hora_inicio_comida ? (editForm.hora_inicio_comida.length === 16 ? `${editForm.hora_inicio_comida.slice(11)}:00` : editForm.hora_inicio_comida.slice(11, 19)) : null,
+          fecha_inicio_comida: editForm.hora_inicio_comida ? editForm.hora_inicio_comida.slice(0, 10) : null,
+          hora_fin_comida: editForm.hora_fin_comida ? (editForm.hora_fin_comida.length === 16 ? `${editForm.hora_fin_comida.slice(11)}:00` : editForm.hora_fin_comida.slice(11, 19)) : null,
+          fecha_fin_comida: editForm.hora_fin_comida ? editForm.hora_fin_comida.slice(0, 10) : null,
+          hora_salida: editForm.hora_salida ? (editForm.hora_salida.length === 16 ? `${editForm.hora_salida.slice(11)}:00` : editForm.hora_salida.slice(11, 19)) : null,
+          fecha_salida: editForm.hora_salida ? editForm.hora_salida.slice(0, 10) : null,
+        }),
+      });
+      const resultado = await respuesta.json().catch(() => null);
+      if (respuesta.status === 409 && resultado?.requiere_confirmacion_horarios_futuros) {
+        setConfirmacionFuturos(resultado);
+        return;
+      }
+      if (!respuesta.ok) {
+        const primerError = Object.values(resultado?.errors || {})[0]?.[0];
+        throw new Error(primerError || resultado?.message || `Error HTTP ${respuesta.status}`);
+      }
+      setConfirmacionFuturos(null);
   
       setEditItem(null);
 
       showSuccessMessage(
-        "Asistencia actualizada correctamente.",
+        resultado?.message || "Asistencia actualizada correctamente.",
         "edit"
       );
       
@@ -1479,6 +1583,24 @@ export default function AdminAsistencias() {
     load(1, filters);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const resumenTiempoDetalle = detailItem
+    ? obtenerResumenTiempo(detailItem)
+    : null;
+
+  const salidaPosteriorDetalle = (() => {
+    if (!detailItem) return null;
+    const empresa = detailItem.empresa_laboral?.nombre || detailItem.empresa_nombre_snapshot;
+    const entrada = obtenerFechaHoraAsistencia(detailItem.hora_entrada, empresa);
+    const salida = obtenerFechaHoraAsistencia(detailItem.hora_salida, empresa);
+    if (!entrada || !salida) return null;
+    const dias = salida.dia - entrada.dia;
+    const inicio = String(detailItem.turno_hora_inicio_snapshot ?? detailItem.turno?.hora_inicio ?? "").slice(0, 5);
+    const fin = String(detailItem.turno_hora_fin_snapshot ?? detailItem.turno?.hora_fin ?? "").slice(0, 5);
+    const horarioConocido = /^\d{2}:\d{2}$/.test(inicio) && /^\d{2}:\d{2}$/.test(fin);
+    if (dias <= 0 || (dias === 1 && (!horarioConocido || fin < inicio))) return null;
+    return `Registrada ${dias} ${dias === 1 ? "día" : "días"} después`;
+  })();
 
   const detalleMapaUrl =
     detailItem
@@ -2386,6 +2508,7 @@ export default function AdminAsistencias() {
                   <th style={S.th}>Salida</th>
                   <th style={S.th}>Presencia</th>
                   <th style={S.th}>Trabajado</th>
+                  <th style={S.th}>Adicional</th>
                   <th style={S.th}>Jornada</th>
                   
                   {canViewHistory ? (
@@ -2401,8 +2524,8 @@ export default function AdminAsistencias() {
                   <tr>
                     <td
                       colSpan={
-                        12 +
-                        (canViewHistory ? 1 : 0)
+                        13 +
+                          (canViewHistory ? 1 : 0)
                       }
                       style={{
                         ...S.td,
@@ -2419,6 +2542,8 @@ export default function AdminAsistencias() {
                     const esIncidencia = row.registro_tipo === "incidencia";
                     const esSinAsistencia = esIncidencia || esDescanso;
                   
+                    const resumenTiempo = esSinAsistencia ? null : obtenerResumenTiempo(row);
+
                     return (
                       <tr
                         key={`${row.registro_tipo}-${row.id}`}
@@ -2474,18 +2599,62 @@ export default function AdminAsistencias() {
                         </td>
 
                         <td style={S.td}>
-                          {esSinAsistencia ? "—" : row.hora_inicio_comida ? (
-                            <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 3 }}>
-                              <HoraReprosisa value={row.hora_inicio_comida} empresaLaboral={row.empresa_nombre_snapshot} />
+                          {esSinAsistencia ? (
+                            "—"
+                          ) : resumenTiempo?.comidaIncompleta ? (
+                            <span style={{ color: "#b45309", fontSize: 11, fontWeight: 800 }}>
+                              Registro incompleto
+                            </span>
+                          ) : row.hora_inicio_comida && row.hora_fin_comida ? (
+                            <div
+                              style={{
+                                display: "flex",
+                                justifyContent: "center",
+                                alignItems: "flex-start",
+                                gap: 3,
+                              }}
+                            >
+                              <HoraAsistenciaConFecha
+                                value={row.hora_inicio_comida}
+                                horaEntrada={row.hora_entrada}
+                                empresaLaboral={row.empresa_nombre_snapshot}
+                              />
                               <span>–</span>
-                              <HoraReprosisa value={row.hora_fin_comida} empresaLaboral={row.empresa_nombre_snapshot} />
+                              <HoraAsistenciaConFecha
+                                value={row.hora_fin_comida}
+                                horaEntrada={row.hora_entrada}
+                                empresaLaboral={row.empresa_nombre_snapshot}
+                              />
                             </div>
-                          ) : "—"}
+                          ) : resumenTiempo?.comidaNoRegistrada ? (
+                            <span
+                              title={`El turno contempla ${resumenTiempo.comidaAsignada / 60} minutos de comida, pero no hay un descanso registrado`}
+                              style={{
+                                display: "inline-flex",
+                                padding: "5px 8px",
+                                borderRadius: 999,
+                                background: "#fffbeb",
+                                border: "1px solid #fde68a",
+                                color: "#92400e",
+                                fontSize: 11,
+                                fontWeight: 800,
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              No registrada
+                            </span>
+                          ) : (
+                            "—"
+                          )}
                         </td>
 
                         <td style={S.td}>
                           {esSinAsistencia ? "—" : (
-                            <HoraReprosisa value={row.hora_salida} empresaLaboral={row.empresa_nombre_snapshot} />
+                            <HoraAsistenciaConFecha
+                              value={row.hora_salida}
+                              horaEntrada={row.hora_entrada}
+                              empresaLaboral={row.empresa_nombre_snapshot}
+                            />
                           )}
                         </td>
 
@@ -2504,7 +2673,26 @@ export default function AdminAsistencias() {
                                 row.segundos_trabajados
                               )}
                         </td>
-                  
+
+                        <td style={S.td}>
+                          {esSinAsistencia || resumenTiempo?.adicional == null
+                            ? "—"
+                            : resumenTiempo.adicional > 0
+                              ? (
+                                  <span
+                                    style={{
+                                      color: "#b45309",
+                                      fontWeight: 900,
+                                      whiteSpace: "nowrap",
+                                    }}
+                                    title="Tiempo adicional informativo; no equivale a horas extras autorizadas"
+                                  >
+                                    +{formatSeconds(resumenTiempo.adicional)}
+                                  </span>
+                                )
+                              : "—"}
+                        </td>
+
                         <td style={S.td}>
                           {esDescanso ? (
                             <span style={{
@@ -3911,7 +4099,7 @@ export default function AdminAsistencias() {
         </div>
       ) : null}
 
-      {editItem ? (
+      {editItem && !confirmacionFuturos ? (
         <div
           style={S.modalBackdrop}
           onMouseDown={(e) => {
@@ -3988,6 +4176,9 @@ export default function AdminAsistencias() {
               </div>
             ) : null}
       
+            <div style={{ ...S.muted, marginTop: 12 }}>
+              Los horarios de edición corresponden a CDMX. Para Reprosisa, la hora operativa se muestra una hora antes en el listado. Conserva las fechas originales si no deseas corregirlas.
+            </div>
             <div
               style={{
                 ...S.detailGrid,
@@ -4001,17 +4192,14 @@ export default function AdminAsistencias() {
       
                 <input
                   type="date"
-                  value={
-                    editForm.fecha
-                  }
-                  onChange={(e) =>
-                    setEditField(
-                      "fecha",
-                      e.target.value
-                    )
-                  }
-                  style={S.input}
+                  value={editForm.fecha}
+                  disabled
+                  title="La fecha original se conserva para proteger el historial de asistencia"
+                  style={{ ...S.input, background: "#f1f5f9", color: "#475569", cursor: "not-allowed" }}
                 />
+                <div style={{ marginTop: 5, fontSize: 11, color: "#64748b" }}>
+                  La fecha no se puede modificar. Para otro día debe crearse una asistencia independiente.
+                </div>
               </div>
       
               <div>
@@ -4038,11 +4226,11 @@ export default function AdminAsistencias() {
       
               <div>
                 <div style={S.label}>
-                  Inicio de comida
+                  Inicio de comida (fecha y hora)
                 </div>
       
                 <input
-                  type="time"
+                  type="datetime-local"
                   step="1"
                   value={
                     editForm
@@ -4060,11 +4248,11 @@ export default function AdminAsistencias() {
       
               <div>
                 <div style={S.label}>
-                  Fin de comida
+                  Fin de comida (fecha y hora)
                 </div>
       
                 <input
-                  type="time"
+                  type="datetime-local"
                   step="1"
                   value={
                     editForm
@@ -4082,11 +4270,11 @@ export default function AdminAsistencias() {
       
               <div>
                 <div style={S.label}>
-                  Hora de salida
+                  Salida (fecha y hora)
                 </div>
       
                 <input
-                  type="time"
+                  type="datetime-local"
                   step="1"
                   value={
                     editForm
@@ -4123,7 +4311,7 @@ export default function AdminAsistencias() {
       
               <button
                 type="button"
-                onClick={saveEdit}
+                onClick={() => saveEdit(false)}
                 disabled={editLoading}
                 style={{
                   ...S.buttonPrimary,
@@ -4148,6 +4336,41 @@ export default function AdminAsistencias() {
                   ? "Guardando..."
                   : "Guardar cambios"}
               </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {editItem && confirmacionFuturos ? (
+        <div style={{ ...S.modalBackdrop, zIndex: 110 }}>
+          <div role="alertdialog" aria-modal="true" aria-labelledby="confirmar-horarios-titulo"
+            style={{ ...S.modal, maxWidth: 500 }}>
+            <div id="confirmar-horarios-titulo" style={{ fontSize: 20, fontWeight: 900, color: "#92400e" }}>
+              <i className="fa-solid fa-triangle-exclamation" style={{ marginRight: 8 }} />
+              Confirmar horarios futuros
+            </div>
+            <p style={{ color: "#334155", fontSize: 14 }}>
+              Uno o más horarios ingresados son posteriores al momento actual.
+            </p>
+            <div style={{ ...S.detailBox, background: "#fffbeb", borderColor: "#fde68a" }}>
+              <div style={S.detailLabel}>Fecha y hora actual (CDMX)</div>
+              <div style={S.detailValue}>{confirmacionFuturos.hora_actual}</div>
+              {confirmacionFuturos.horarios_futuros.map((item) => (
+                <div key={item.campo} style={{ marginTop: 10 }}>
+                  <div style={S.detailLabel}>{item.label} (CDMX)</div>
+                  <div style={{ ...S.detailValue, color: "#92400e" }}>{item.valor}</div>
+                </div>
+              ))}
+            </div>
+            <p style={{ fontSize: 13, color: "#334155" }}>
+              Los cambios se guardarán inmediatamente y quedarán registrados en el historial. No se programarán para más tarde. ¿Deseas continuar?
+            </p>
+            {editError ? <div style={S.error}>{editError}</div> : null}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, flexWrap: "wrap", marginTop: 18 }}>
+              <button type="button" style={S.buttonSecondary} disabled={editLoading}
+                onClick={() => setConfirmacionFuturos(null)}>Cancelar</button>
+              <button type="button" style={S.buttonPrimary} disabled={editLoading}
+                onClick={() => saveEdit(true)}>{editLoading ? "Guardando..." : "Confirmar y guardar"}</button>
             </div>
           </div>
         </div>
@@ -4306,8 +4529,8 @@ export default function AdminAsistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  {detailItem.turno
-                    ?.nombre ||
+                  {detailItem.turno_nombre_snapshot ??
+                    detailItem.turno?.nombre ??
                     "—"}
                 </div>
               </div>
@@ -4318,23 +4541,13 @@ export default function AdminAsistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  {detailItem.turno
-                    ? `${String(
-                        detailItem.turno
-                          .hora_inicio ||
-                          ""
-                      ).slice(
-                        0,
-                        5
-                      )} - ${String(
-                        detailItem.turno
-                          .hora_fin ||
-                          ""
-                      ).slice(
-                        0,
-                        5
-                      )}`
-                    : "—"}
+                  {(() => {
+                    const inicio = detailItem.turno_hora_inicio_snapshot ?? detailItem.turno?.hora_inicio;
+                    const fin = detailItem.turno_hora_fin_snapshot ?? detailItem.turno?.hora_fin;
+                    return inicio && fin
+                      ? `${String(inicio).slice(0, 5)} - ${String(fin).slice(0, 5)}`
+                      : "—";
+                  })()}
                 </div>
               </div>
 
@@ -4344,11 +4557,17 @@ export default function AdminAsistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  {detailItem.turno
-                    ?.horas_jornada !==
-                  null
-                    ? `${detailItem.turno.horas_jornada} h`
-                    : "—"}
+                  {(() => {
+                    const horas =
+                      detailItem.jornada_horas_requeridas_snapshot ??
+                      detailItem.jornada_horas_requeridas ??
+                      detailItem.turno_horas_jornada_snapshot ??
+                      detailItem.turno?.horas_jornada;
+
+                    return horas != null
+                      ? `${Number(horas)} h`
+                      : "—";
+                  })()}
                 </div>
               </div>
 
@@ -4389,9 +4608,10 @@ export default function AdminAsistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  <HoraReprosisa
+                  <HoraAsistenciaConFecha
                     value={detailItem.hora_entrada}
                     empresaLaboral={detailItem?.empresa_laboral?.nombre || detailItem?.empresa_nombre_snapshot}
+                    mostrarFecha={true}
                   />
                 </div>
               </div>
@@ -4402,8 +4622,9 @@ export default function AdminAsistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  <HoraReprosisa
+                  <HoraAsistenciaConFecha
                     value={detailItem.hora_inicio_comida}
+                    horaEntrada={detailItem.hora_entrada}
                     empresaLaboral={detailItem?.empresa_laboral?.nombre || detailItem?.empresa_nombre_snapshot}
                   />
                 </div>
@@ -4415,8 +4636,9 @@ export default function AdminAsistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  <HoraReprosisa
+                  <HoraAsistenciaConFecha
                     value={detailItem.hora_fin_comida}
+                    horaEntrada={detailItem.hora_entrada}
                     empresaLaboral={detailItem?.empresa_laboral?.nombre || detailItem?.empresa_nombre_snapshot}
                   />
                 </div>
@@ -4428,9 +4650,11 @@ export default function AdminAsistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  <HoraReprosisa
+                  <HoraAsistenciaConFecha
                     value={detailItem.hora_salida}
+                    horaEntrada={detailItem.hora_entrada}
                     empresaLaboral={detailItem?.empresa_laboral?.nombre || detailItem?.empresa_nombre_snapshot}
+                    mostrarFecha={true}
                   />
                 </div>
               </div>
@@ -4450,20 +4674,21 @@ export default function AdminAsistencias() {
 
               <div style={S.detailBox}>
                 <div style={S.detailLabel}>
-                  Comida
+                  Comida registrada
                 </div>
 
                 <div style={S.detailValue}>
-                  {Number(
-                    detailItem.turno
-                      ?.minutos_comida ||
-                      0
-                  ) <= 0
-                    ? "No aplica"
-                    : formatSeconds(
-                        detailItem
-                          .segundos_comida
-                      )}
+                  {resumenTiempoDetalle?.comidaAsignada == null
+                    ? "—"
+                    : resumenTiempoDetalle.comidaAsignada <= 0
+                      ? "No aplica"
+                      : resumenTiempoDetalle.comidaNoRegistrada
+                        ? (
+                            <span style={{ color: "#b45309" }}>
+                              No registrada
+                            </span>
+                          )
+                        : formatSeconds(detailItem.segundos_comida)}
                 </div>
               </div>
 
@@ -4479,7 +4704,86 @@ export default function AdminAsistencias() {
                   )}
                 </div>
               </div>
+
+              <div style={S.detailBox}>
+                <div style={S.detailLabel}>Comida asignada</div>
+                <div style={S.detailValue}>
+                  {resumenTiempoDetalle?.comidaAsignada == null
+                    ? "—"
+                    : resumenTiempoDetalle.comidaAsignada > 0
+                      ? `${resumenTiempoDetalle.comidaAsignada / 60} minutos`
+                      : "No aplica"}
+                </div>
+              </div>
+
+              <div style={S.detailBox}>
+                <div style={S.detailLabel}>Tiempo adicional</div>
+                <div
+                  style={{
+                    ...S.detailValue,
+                    color: resumenTiempoDetalle?.adicional > 0
+                      ? "#b45309"
+                      : "#0f172a",
+                  }}
+                >
+                  {resumenTiempoDetalle?.adicional == null
+                    ? "—"
+                    : resumenTiempoDetalle.adicional > 0
+                      ? `+${formatSeconds(resumenTiempoDetalle.adicional)}`
+                      : "Sin tiempo adicional"}
+                </div>
+
+                {resumenTiempoDetalle?.adicional > 0 && (
+                  <div
+                    style={{
+                      marginTop: 5,
+                      fontSize: 11,
+                      color: "#64748b",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    Tiempo informativo, no implica horas extras autorizadas.
+                  </div>
+                )}
+              </div>
             </div>
+
+            {resumenTiempoDetalle?.comidaNoRegistrada && (
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: "10px 12px",
+                  background: "#fffbeb",
+                  border: "1px solid #fde68a",
+                  borderRadius: 10,
+                  color: "#92400e",
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                }}
+              >
+                <i className="fa-solid fa-utensils" style={{ marginRight: 8 }} />
+                <strong>Comida no registrada.</strong>{" "}
+                Este turno contempla {resumenTiempoDetalle.comidaAsignada / 60} minutos
+                de comida, pero no existe un descanso registrado en esta asistencia.
+              </div>
+            )}
+
+            {resumenTiempoDetalle?.comidaIncompleta && (
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: "10px 12px",
+                  background: "#fffbeb",
+                  border: "1px solid #fde68a",
+                  borderRadius: 10,
+                  color: "#92400e",
+                  fontSize: 12,
+                }}
+              >
+                <strong>Registro de comida incompleto.</strong>{" "}
+                Falta registrar el inicio o el fin del descanso.
+              </div>
+            )}
 
             <div
               style={{
@@ -4540,43 +4844,33 @@ export default function AdminAsistencias() {
 
               <EstadoBadge
                 label="Salida"
-                value={
-                  detailItem
-                    .hora_salida
-                    ? formatEstadoHorario(
-                        detailItem
-                          .estado_salida
-                      )
-                    : "En curso"
-                }
-                tone={
-                  !detailItem
-                    .hora_salida
-                    ? "neutral"
-                    : detailItem
-                        .estado_salida ===
-                      "dentro_horario"
-                      ? "success"
-                      : detailItem
-                          .estado_salida ===
-                        "fuera_horario"
-                        ? "danger"
-                        : "neutral"
-                }
+                value={salidaPosteriorDetalle || (detailItem.hora_salida
+                  ? formatEstadoHorario(detailItem.estado_salida)
+                  : "En curso")}
+                tone={salidaPosteriorDetalle ? "warning" : !detailItem.hora_salida
+                  ? "neutral" : detailItem.estado_salida === "dentro_horario"
+                    ? "success" : detailItem.estado_salida === "fuera_horario"
+                      ? "danger" : "neutral"}
               />
 
               <EstadoBadge
                 label="Comida"
-                value={formatEstadoComida(
-                  detailItem
-                    .estado_comida,
-                  detailItem.turno
-                    ?.minutos_comida
-                )}
+                value={resumenTiempoDetalle?.comidaNoRegistrada
+                  ? "No registrada"
+                  : resumenTiempoDetalle?.comidaIncompleta
+                    ? "Registro incompleto"
+                    : formatEstadoComida(
+                        detailItem.estado_comida,
+                        detailItem.turno_minutos_comida_snapshot ??
+                          detailItem.turno?.minutos_comida
+                      )}
                 tone={
-                  detailItem
-                    .estado_comida ===
-                  "completa"
+                  resumenTiempoDetalle?.comidaNoRegistrada ||
+                  resumenTiempoDetalle?.comidaIncompleta
+                    ? "warning"
+                    : detailItem
+                        .estado_comida ===
+                      "completa"
                     ? "success"
                     : detailItem
                           .estado_comida ===

@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Api\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\Asistencia;
 use App\Models\AsistenciaHistory;
-use App\Models\AsistenciaIncidencia;
 use Carbon\Carbon;
 use App\Support\Asistencias\CalculadoraJornada;
 use Illuminate\Http\Request;
@@ -127,6 +126,8 @@ class AsistenciasAdminController extends Controller
                                     ->hora_salida
                             );
     
+                        $item['segundos_adicionales'] = $this->getIndicadoresExportacion($registro)['segundos_adicionales'];
+
                         return $item;
                     }
                 )
@@ -266,7 +267,7 @@ class AsistenciasAdminController extends Controller
         );
     
         $sheet->mergeCells(
-            'A1:U1'
+            'A1:W1'
         );
     
         $sheet->setCellValue(
@@ -301,10 +302,12 @@ class AsistenciasAdminController extends Controller
             'Presencia',
             'Tiempo comida',
             'Tiempo trabajado',
+            'Tiempo adicional',
             'Estado día',
             'Estado entrada',
             'Estado salida',
             'Estado comida',
+            'Jornada requerida',
             'Jornada',
             'Método entrada',
             'Incidencia',
@@ -319,14 +322,14 @@ class AsistenciasAdminController extends Controller
     
         $sheet
             ->getStyle(
-                'A3:U3'
+                'A3:W3'
             )
             ->getFont()
             ->setBold(true);
     
         $sheet
             ->getStyle(
-                'A3:U3'
+                'A3:W3'
             )
             ->getFill()
             ->setFillType(
@@ -357,10 +360,12 @@ class AsistenciasAdminController extends Controller
                     $row['presencia'],
                     $row['comida'],
                     $row['trabajado'],
+                    $row['adicional'],
                     $row['estado_dia'],
                     $row['estado_entrada'],
                     $row['estado_salida'],
                     $row['estado_comida'],
+                    $row['jornada_requerida'],
                     $row['estado_jornada'],
                     $row['metodo_entrada'],
                     $row['incidencia_tipo'],
@@ -373,17 +378,27 @@ class AsistenciasAdminController extends Controller
             // Una segunda línea gris sólo en los horarios de Reprosisa.
             foreach (['G' => 'entrada', 'H' => 'inicio_comida', 'I' => 'fin_comida', 'J' => 'salida'] as $col => $key) {
                 $cdmx = $row[$key . '_cdmx'] ?? null;
-                if (!$cdmx || ($row[$key] ?? '—') === '—') {
+                $fecha = $key === 'salida' ? ($row['salida_fecha'] ?? null) : null;
+                if ((!$cdmx && !$fecha) || ($row[$key] ?? '—') === '—') {
                     continue;
                 }
                 $rich = new \PhpOffice\PhpSpreadsheet\RichText\RichText();
                 $rich->createTextRun($row[$key]);
-                $secondary = $rich->createTextRun("\n" . $cdmx . ' CDMX');
-                $secondary->getFont()->setSize(9)->getColor()->setARGB('FF64748B');
+                if ($fecha) {
+                    $dias = $row['salida_dias'] ?? 0;
+                    $texto = $fecha . ($dias > 0 ? ' (+' . $dias . ($dias === 1 ? ' día)' : ' días)') : '');
+                    $fechaRun = $rich->createTextRun("\n" . $texto);
+                    $fechaRun->getFont()->setSize(9)->getColor()->setARGB('FF92400E');
+                }
+                if ($cdmx) {
+                    $fechaCdmx = $key === 'salida' ? ($row['salida_fecha_cdmx'] ?? null) : null;
+                    $secondary = $rich->createTextRun("\n" . ($fechaCdmx ? $fechaCdmx . ' ' : '') . $cdmx . ' CDMX');
+                    $secondary->getFont()->setSize(9)->getColor()->setARGB('FF64748B');
+                }
                 $cell = $sheet->getCell($col . $excelRow);
                 $cell->setValue($rich);
                 $sheet->getStyle($col . $excelRow)->getAlignment()->setWrapText(true);
-                $sheet->getRowDimension($excelRow)->setRowHeight(31);
+                $sheet->getRowDimension($excelRow)->setRowHeight($fecha && $cdmx ? 46 : 31);
             }
 
             $excelRow++;
@@ -394,7 +409,7 @@ class AsistenciasAdminController extends Controller
         ) {
             $sheet
                 ->getStyle(
-                    'A3:U' .
+                    'A3:W' .
                     ($excelRow - 1)
                 )
                 ->getBorders()
@@ -411,7 +426,7 @@ class AsistenciasAdminController extends Controller
         foreach (
             range(
                 'A',
-                'U'
+                'W'
             ) as $column
         ) {
             $sheet
@@ -425,7 +440,7 @@ class AsistenciasAdminController extends Controller
     
         $sheet
             ->getStyle(
-                'A:U'
+                'A:W'
             )
             ->getAlignment()
             ->setVertical(
@@ -638,6 +653,15 @@ class AsistenciasAdminController extends Controller
                 'tipo_trabajo' =>
                     $asistencia
                         ->tipo_trabajo_snapshot,
+
+                // Jornada efectiva almacenada al crear la asistencia.
+                // No alterar las horas originales del turno asignado.
+                'jornada_horas_requeridas' =>
+                    $asistencia->jornada_horas_requeridas_snapshot !== null
+                        ? (float) $asistencia->jornada_horas_requeridas_snapshot
+                        : ($asistencia->turno_horas_jornada_snapshot !== null
+                            ? (float) $asistencia->turno_horas_jornada_snapshot
+                            : null),
     
                 'turno' => [
                     'nombre' =>
@@ -706,6 +730,9 @@ class AsistenciasAdminController extends Controller
                 'segundos_trabajados' =>
                     $asistencia
                         ->segundos_trabajados,
+
+                'segundos_adicionales' =>
+                    $this->getIndicadoresExportacion($asistencia)['segundos_adicionales'],
     
                 /*
                  * Estados.
@@ -1278,7 +1305,7 @@ class AsistenciasAdminController extends Controller
         $data = $request->validate([
             'fecha' => [
                 'required',
-                'date',
+                'date_format:Y-m-d',
             ],
     
             'hora_entrada' => [
@@ -1300,47 +1327,24 @@ class AsistenciasAdminController extends Controller
                 'nullable',
                 'date_format:H:i:s',
             ],
+            'fecha_inicio_comida' => ['nullable', 'date_format:Y-m-d'],
+            'fecha_fin_comida' => ['nullable', 'date_format:Y-m-d'],
+            'fecha_salida' => ['nullable', 'date_format:Y-m-d'],
+            'confirmar_horarios_futuros' => ['sometimes', 'boolean'],
         ]);
     
         /*
-         * Una asistencia historica puede corregirse en su misma fecha,
-         * aunque despues se haya registrado una incidencia ese dia.
-         * Solo bloquear el CAMBIO de fecha hacia un dia con incidencia.
-         * No alterar ni eliminar la incidencia ni su revision asociada.
+         * La fecha identifica la jornada y determina los snapshots del turno.
+         * Cambiarla reutilizaría una configuración histórica de otro día.
+         * Se permite corregir los horarios, nunca trasladar la asistencia.
          */
         $fechaOriginal = $asistencia->fecha?->toDateString();
         $fechaNueva = Carbon::parse($data['fecha'], self::TIMEZONE)->toDateString();
-        $cambiaFecha = $fechaNueva !== $fechaOriginal;
 
-        $incidenciaFecha = $cambiaFecha
-            ? AsistenciaIncidencia::query()
-                ->where('user_id', $asistencia->user_id)
-                ->whereDate('fecha', $fechaNueva)
-                ->first()
-            : null;
-
-        if ($incidenciaFecha) {
-            $tipoLabel =
-                match (
-                    $incidenciaFecha->tipo
-                ) {
-                    'vacaciones' =>
-                        'Vacaciones',
-        
-                    'incapacidad' =>
-                        'Incapacidad',
-        
-                    'festivo' =>
-                        'Día festivo',
-        
-                    default =>
-                        'Incidencia',
-                };
-        
+        if ($fechaNueva !== $fechaOriginal) {
             return response()->json([
-                'message' =>
-                    "No se puede guardar la asistencia porque el empleado tiene registrada la incidencia {$tipoLabel} en esa fecha.",
-            ], 409);
+                'message' => 'No se puede modificar la fecha de una asistencia existente. Registra una asistencia independiente para la nueva fecha.',
+            ], 422);
         }
 
         /*
@@ -1379,93 +1383,61 @@ class AsistenciasAdminController extends Controller
                 'hora_salida'
             );
     
-        /*
-         * Crear una fecha/hora a partir
-         * de la fecha seleccionada y
-         * la hora del formulario.
-         */
-        $crearMomento =
-            function (?string $hora) use ($data) {
-                if (!$hora) {
-                    return null;
+        // Fechas civiles CDMX: nunca reconstruir una fecha histórica a partir
+        // únicamente de la hora. Los clientes antiguos conservan la fecha original.
+        $crearMomento = function (string $campo, ?string $fechaCampo = null) use ($data, $asistencia, $fechaOriginal) {
+            $hora = $data[$campo] ?? null;
+            $fechaExplicita = $fechaCampo ? ($data[$fechaCampo] ?? null) : null;
+            if (!$hora) {
+                if ($fechaExplicita) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([$campo => 'Indica también la hora.']);
                 }
-    
-                return Carbon::createFromFormat(
-                    'Y-m-d H:i:s',
-                    $data['fecha'] .
-                        ' ' .
-                        $hora,
-                    self::TIMEZONE
-                );
-            };
-    
-        $horaEntrada =
-            $crearMomento(
-                $data['hora_entrada']
-            );
-    
-        $inicioComida =
-            $crearMomento(
-                $data['hora_inicio_comida']
-                    ?? null
-            );
-    
-        /*
-         * Soporte para turnos nocturnos.
-         * Si la comida tiene una hora menor
-         * que la entrada, se entiende que
-         * corresponde al día siguiente.
-         */
-        if (
-            $inicioComida
-            && $inicioComida->lt(
-                $horaEntrada
-            )
-        ) {
-            $inicioComida->addDay();
-        }
-    
-        $finComida =
-            $crearMomento(
-                $data['hora_fin_comida']
-                    ?? null
-            );
-    
-        if ($finComida) {
-            $referencia =
-                $inicioComida
-                ?? $horaEntrada;
-    
-            if (
-                $finComida->lt(
-                    $referencia
-                )
-            ) {
-                $finComida->addDay();
+                return null;
+            }
+            $original = $asistencia->getRawOriginal($campo);
+            if ($fechaCampo && !$fechaExplicita && !$original) {
+                throw \Illuminate\Validation\ValidationException::withMessages([$fechaCampo => 'Indica la fecha del registro.']);
+            }
+            $fecha = $fechaCampo
+                ? ($fechaExplicita ?? Carbon::parse($original, self::TIMEZONE)->toDateString())
+                : $fechaOriginal;
+            return Carbon::createFromFormat('!Y-m-d H:i:s', $fecha . ' ' . $hora, self::TIMEZONE);
+        };
+
+        $horaEntrada = $crearMomento('hora_entrada');
+        $inicioComida = $crearMomento('hora_inicio_comida', 'fecha_inicio_comida');
+        $finComida = $crearMomento('hora_fin_comida', 'fecha_fin_comida');
+        $horaSalida = $crearMomento('hora_salida', 'fecha_salida');
+
+        // Guardar sin cambios no debe recalcular ni alterar la auditoría.
+        $momentos = [
+            'hora_entrada' => $horaEntrada,
+            'hora_inicio_comida' => $inicioComida,
+            'hora_fin_comida' => $finComida,
+            'hora_salida' => $horaSalida,
+        ];
+        $sinCambios = true;
+        foreach ($momentos as $campo => $momento) {
+            $raw = $asistencia->getRawOriginal($campo);
+            $anterior = $raw ? Carbon::parse($raw, self::TIMEZONE)->format('Y-m-d H:i:s') : null;
+            if ($anterior !== $momento?->format('Y-m-d H:i:s')) {
+                $sinCambios = false;
+                break;
             }
         }
-    
-        $horaSalida =
-            $crearMomento(
-                $data['hora_salida']
-                    ?? null
-            );
-    
-        if ($horaSalida) {
-            $referencia =
-                $finComida
-                ?? $inicioComida
-                ?? $horaEntrada;
-    
-            if (
-                $horaSalida->lt(
-                    $referencia
-                )
-            ) {
-                $horaSalida->addDay();
-            }
+        if ($sinCambios) {
+            return response()->json(['message' => 'No se realizaron cambios.', 'asistencia' => $asistencia]);
         }
-    
+
+        $referencia = $horaEntrada;
+        foreach (['hora_inicio_comida' => $inicioComida, 'hora_fin_comida' => $finComida, 'hora_salida' => $horaSalida] as $campo => $momento) {
+            if (!$momento) continue;
+            if ($momento->lt($referencia)) {
+                throw \Illuminate\Validation\ValidationException::withMessages([$campo => 'La fecha y hora deben ser posteriores o iguales al registro anterior.']);
+            }
+            $referencia = $momento;
+        }
+
         /*
          * No puede existir fin de comida
          * sin inicio de comida.
@@ -1517,6 +1489,36 @@ class AsistenciasAdminController extends Controller
             ], 422);
         }
     
+        // La hora del servidor es la referencia, incluso para Reprosisa.
+        // Solo se advierte sobre horarios futuros nuevos o modificados.
+        $ahora = Carbon::now(self::TIMEZONE);
+        $horariosFuturos = [];
+        $etiquetas = [
+            'hora_entrada' => 'Entrada',
+            'hora_inicio_comida' => 'Inicio de comida',
+            'hora_fin_comida' => 'Fin de comida',
+            'hora_salida' => 'Salida',
+        ];
+        foreach ($momentos as $campo => $momento) {
+            $raw = $asistencia->getRawOriginal($campo);
+            $anterior = $raw ? Carbon::parse($raw, self::TIMEZONE)->format('Y-m-d H:i:s') : null;
+            if ($momento && $momento->gt($ahora) && $anterior !== $momento->format('Y-m-d H:i:s')) {
+                $horariosFuturos[] = [
+                    'campo' => $campo,
+                    'label' => $etiquetas[$campo],
+                    'valor' => $momento->format('d/m/Y H:i:s'),
+                ];
+            }
+        }
+        if ($horariosFuturos && !$request->boolean('confirmar_horarios_futuros')) {
+            return response()->json([
+                'message' => 'Confirma los horarios futuros antes de guardar.',
+                'requiere_confirmacion_horarios_futuros' => true,
+                'hora_actual' => $ahora->format('d/m/Y H:i:s'),
+                'horarios_futuros' => $horariosFuturos,
+            ], 409);
+        }
+
         /*
          * ==========================
          * COMIDA
@@ -1615,12 +1617,14 @@ class AsistenciasAdminController extends Controller
              * La comida autorizada puede completar la jornada, pero
              * no se contabiliza como tiempo de trabajo efectivo adicional.
              */
-            $calculoJornada = CalculadoraJornada::calcular(
+            $calculoJornada = CalculadoraJornada::calcularParaFecha(
+                $asistencia->fecha->toDateString(),
                 $segundosPresencia,
                 $segundosComidaCalculo,
                 (float) $turno->horas_jornada,
                 (bool) $turno->comida_cuenta_jornada,
-                (int) $turno->minutos_comida
+                (int) $turno->minutos_comida,
+                (bool) $asistencia->jornada_es_becario_snapshot
             );
             $segundosTrabajados = $calculoJornada['segundos_trabajados'];
             $estadoJornada = $calculoJornada['estado_jornada'];
@@ -2240,15 +2244,23 @@ class AsistenciasAdminController extends Controller
     /**
      * Descansos virtuales para el listado administrativo.
      * No crean asistencias y respetan la configuracion laboral historica.
-     * Solo se generan fechas hasta hoy, incluso al consultar futuros.
+     * Se permiten fechas futuras cuando el usuario activa incluir_futuros.
      */
     private function buildDescansosVirtualesQuery(array $data)
     {
         $hoy = Carbon::now(self::TIMEZONE)->startOfDay();
+
+        $incluirFuturos = filter_var(
+            $data['incluir_futuros'] ?? false,
+            FILTER_VALIDATE_BOOLEAN
+        );
+
         $hasta = !empty($data['fecha_hasta'])
             ? Carbon::parse($data['fecha_hasta'], self::TIMEZONE)->startOfDay()
             : $hoy->copy();
-        if ($hasta->gt($hoy)) {
+
+        // Limitar a hoy únicamente si NO se incluyen registros futuros.
+        if (!$incluirFuturos && $hasta->gt($hoy)) {
             $hasta = $hoy->copy();
         }
 
@@ -2302,14 +2314,30 @@ class AsistenciasAdminController extends Controller
                 $q->whereNull('t.vigente_hasta')
                     ->orWhereColumn('t.vigente_hasta', '>=', 'calendario.fecha');
             })
-            ->whereRaw('CASE DAYOFWEEK(calendario.fecha) '
-                . 'WHEN 1 THEN COALESCE(t.domingo,0) '
-                . 'WHEN 2 THEN COALESCE(t.lunes,0) '
-                . 'WHEN 3 THEN COALESCE(t.martes,0) '
-                . 'WHEN 4 THEN COALESCE(t.miercoles,0) '
-                . 'WHEN 5 THEN COALESCE(t.jueves,0) '
-                . 'WHEN 6 THEN COALESCE(t.viernes,0) '
-                . 'WHEN 7 THEN COALESCE(t.sabado,0) END = 0')
+
+            ->whereRaw("
+                COALESCE(
+                    (
+                        SELECT ths.laborable
+                        FROM turno_horarios_semanales AS ths
+                        WHERE ths.turno_id = t.id
+                          AND ths.dia_semana = WEEKDAY(calendario.fecha) + 1
+                          AND ths.vigente_desde <= calendario.fecha
+                        ORDER BY ths.vigente_desde DESC, ths.id DESC
+                        LIMIT 1
+                    ),
+                    CASE DAYOFWEEK(calendario.fecha)
+                        WHEN 1 THEN COALESCE(t.domingo, 0)
+                        WHEN 2 THEN COALESCE(t.lunes, 0)
+                        WHEN 3 THEN COALESCE(t.martes, 0)
+                        WHEN 4 THEN COALESCE(t.miercoles, 0)
+                        WHEN 5 THEN COALESCE(t.jueves, 0)
+                        WHEN 6 THEN COALESCE(t.viernes, 0)
+                        WHEN 7 THEN COALESCE(t.sabado, 0)
+                    END
+                ) = 0
+            ")
+
             ->whereNotExists(function ($q) {
                 $q->selectRaw('1')->from('user_control_accesos as posterior')
                     ->whereColumn('posterior.user_id', 'uca.user_id')
@@ -2357,12 +2385,14 @@ class AsistenciasAdminController extends Controller
             ->addSelect('uca.empresa_id as empresa_id_snapshot')
             ->addSelect('e.nombre as empresa_nombre_snapshot')
             ->addSelect('uca.tipo_trabajo as tipo_trabajo_snapshot')
-            ->addSelect('t.nombre as turno_nombre_snapshot')
+            ->selectRaw('COALESCE(t.nombre_historico, t.nombre) AS turno_nombre_snapshot')
             ->addSelect('t.hora_inicio as turno_hora_inicio_snapshot')
             ->addSelect('t.hora_fin as turno_hora_fin_snapshot')
             ->addSelect('t.horas_jornada as turno_horas_jornada_snapshot')
+            ->selectRaw('NULL AS jornada_horas_requeridas_snapshot')
             ->addSelect('t.minutos_comida as turno_minutos_comida_snapshot')
             ->addSelect('t.comida_cuenta_jornada as turno_comida_cuenta_jornada_snapshot')
+            ->selectRaw('NULL AS jornada_es_becario_snapshot')
             ->selectRaw("'descanso' AS registro_tipo")
             ->selectRaw('NULL AS incidencia_tipo')
             ->selectRaw('NULL AS incidencia_observaciones')
@@ -2425,8 +2455,10 @@ class AsistenciasAdminController extends Controller
                     'asistencias.turno_hora_inicio_snapshot',
                     'asistencias.turno_hora_fin_snapshot',
                     'asistencias.turno_horas_jornada_snapshot',
+                    'asistencias.jornada_horas_requeridas_snapshot',
                     'asistencias.turno_minutos_comida_snapshot',
                     'asistencias.turno_comida_cuenta_jornada_snapshot',
+                    'asistencias.jornada_es_becario_snapshot',
     
                     DB::raw(
                         "'asistencia' as registro_tipo"
@@ -2686,7 +2718,7 @@ class AsistenciasAdminController extends Controller
                              THEN asistencia_incidencias.turno_nombre_snapshot
                              ELSE (
                             SELECT
-                                t.nombre
+                                COALESCE(t.nombre_historico, t.nombre)
                             FROM
                                 user_control_accesos uca
                             LEFT JOIN
@@ -2722,6 +2754,10 @@ class AsistenciasAdminController extends Controller
                     DB::raw(
                         'NULL as turno_horas_jornada_snapshot'
                     ),
+
+                    DB::raw(
+                        'NULL as jornada_horas_requeridas_snapshot'
+                    ),
     
                     DB::raw(
                         'NULL as turno_minutos_comida_snapshot'
@@ -2730,6 +2766,7 @@ class AsistenciasAdminController extends Controller
                     DB::raw(
                         'NULL as turno_comida_cuenta_jornada_snapshot'
                     ),
+                    DB::raw('NULL as jornada_es_becario_snapshot'),
     
                     DB::raw(
                         "'incidencia' as registro_tipo"
@@ -2991,6 +3028,38 @@ class AsistenciasAdminController extends Controller
         return $hora->format('H:i:s');
     }
 
+    // Fechas civiles operativas; no se alteran los horarios guardados.
+    private function salidaPosteriorExportacion($registro): array
+    {
+        $info = ['fecha' => null, 'fecha_cdmx' => null, 'dias' => 0, 'aviso' => null];
+        if (!$registro->hora_entrada || !$registro->hora_salida) {
+            return $info;
+        }
+        $entrada = Carbon::parse($registro->hora_entrada, self::TIMEZONE);
+        $salida = Carbon::parse($registro->hora_salida, self::TIMEZONE);
+        $reprosisa = mb_strtolower(trim((string) $registro->empresa_nombre_snapshot)) === 'reprosisa';
+        $fechaCdmx = $salida->format('d/m/Y');
+        if ($reprosisa) {
+            $entrada->subHour();
+            $salida->subHour();
+        }
+        $dias = (int) $entrada->copy()->startOfDay()->diffInDays($salida->copy()->startOfDay(), false);
+        if ($dias !== 0) {
+            $info['fecha'] = $salida->format('d/m/Y');
+        }
+        if ($reprosisa && ($dias !== 0 || $fechaCdmx !== $salida->format('d/m/Y'))) {
+            $info['fecha_cdmx'] = $fechaCdmx;
+        }
+        $info['dias'] = $dias;
+        $inicio = substr((string) $registro->turno_hora_inicio_snapshot, 0, 5);
+        $fin = substr((string) $registro->turno_hora_fin_snapshot, 0, 5);
+        $horarioConocido = preg_match('/^\d{2}:\d{2}$/', $inicio) && preg_match('/^\d{2}:\d{2}$/', $fin);
+        if ($dias > 0 && !($dias === 1 && (!$horarioConocido || $fin < $inicio))) {
+            $info['aviso'] = 'Registrada ' . $dias . ($dias === 1 ? ' día después' : ' días después');
+        }
+        return $info;
+    }
+
     private function formatExportDuration(
         $value
     ): string {
@@ -3030,6 +3099,71 @@ class AsistenciasAdminController extends Controller
         );
     }
     
+    /**
+     * Indicadores informativos para las exportaciones.
+     * Se calculan únicamente con los snapshots históricos del registro.
+     * El tiempo adicional no representa horas extras autorizadas.
+     */
+    private function getIndicadoresExportacion($registro): array
+    {
+        $vacio = [
+            'adicional' => '—',
+            'segundos_adicionales' => null,
+            'comida_no_registrada' => false,
+            'comida_incompleta' => false,
+        ];
+
+        if (empty($registro->hora_salida)) {
+            return $vacio;
+        }
+
+        // Usar la fecha original de jornada, nunca la fecha de salida.
+        $fecha = $registro->fecha ?? null;
+        $fechaJornada = $fecha instanceof \DateTimeInterface
+            ? $fecha->format('Y-m-d')
+            : substr((string) $fecha, 0, 10);
+        $fechaValidada = \DateTimeImmutable::createFromFormat('!Y-m-d', $fechaJornada);
+        if (!$fechaValidada || $fechaValidada->format('Y-m-d') !== $fechaJornada) {
+            return $vacio;
+        }
+        $nuevasReglas = $fechaJornada >= CalculadoraJornada::FECHA_NUEVAS_REGLAS;
+
+        $horasRequeridas = $nuevasReglas
+            ? ($registro->jornada_horas_requeridas_snapshot ?? $registro->turno_horas_jornada_snapshot ?? null)
+            : ($registro->turno_horas_jornada_snapshot ?? null);
+        $minutosComida = $registro->turno_minutos_comida_snapshot ?? null;
+        $segundosTrabajados = $registro->segundos_trabajados ?? null;
+
+        if ($horasRequeridas === null || $minutosComida === null || $segundosTrabajados === null) {
+            return $vacio;
+        }
+
+        $requerido = max(0, (int) round((float) $horasRequeridas * 3600));
+        $comidaAsignada = max(0, (int) $minutosComida * 60);
+        $trabajado = max(0, (int) $segundosTrabajados);
+        $becario = (bool) ($registro->jornada_es_becario_snapshot ?? false);
+        $comidaCuenta = (bool) ($registro->turno_comida_cuenta_jornada_snapshot ?? false);
+        // Antes del 01/12/2026 no existía margen de comida en el cálculo de jornada.
+        // Las nuevas reglas descuentan solo la parte autorizada no utilizada.
+        $comidaReal = max(0, (int) ($registro->segundos_comida ?? 0));
+        $margenComida = ($nuevasReglas && !$becario && !$comidaCuenta)
+            ? max(0, $comidaAsignada - $comidaReal)
+            : 0;
+        $adicional = max(0, $trabajado - $requerido - $margenComida);
+
+        $inicio = !empty($registro->hora_inicio_comida);
+        $fin = !empty($registro->hora_fin_comida);
+
+        return [
+            'segundos_adicionales' => $adicional,
+            'adicional' => $adicional > 0
+                ? '+' . $this->formatExportDuration($adicional)
+                : '—',
+            'comida_no_registrada' => $comidaAsignada > 0 && !$inicio && !$fin,
+            'comida_incompleta' => $comidaAsignada > 0 && ($inicio xor $fin),
+        ];
+    }
+
     private function mapExportRows(
         $registros
     ) {
@@ -3110,6 +3244,11 @@ class AsistenciasAdminController extends Controller
                             '—',
                 
                         'trabajado' =>
+                            '—',
+
+                        'adicional' => '—',
+
+                        'jornada_requerida' =>
                             '—',
                 
                         'estado_dia' =>
@@ -3195,7 +3334,10 @@ class AsistenciasAdminController extends Controller
                             ->turno_minutos_comida_snapshot
                         ?? 0
                     );
-    
+
+                $indicadores = $this->getIndicadoresExportacion($registro);
+                $salidaPosterior = $this->salidaPosteriorExportacion($registro);
+
                 return [
                     'fecha' =>
                         $registro->fecha
@@ -3254,6 +3396,9 @@ class AsistenciasAdminController extends Controller
 
                     'salida_cdmx' =>
                         $this->formatExportCdmxTime($registro->hora_salida, $registro->empresa_nombre_snapshot),
+                    'salida_fecha' => $salidaPosterior['fecha'],
+                    'salida_fecha_cdmx' => $salidaPosterior['fecha_cdmx'],
+                    'salida_dias' => $salidaPosterior['dias'],
     
                     'presencia' =>
                         $this->formatExportDuration(
@@ -3264,17 +3409,29 @@ class AsistenciasAdminController extends Controller
                     'comida' =>
                         $minutosComida <= 0
                             ? 'No aplica'
-                            : $this
-                                ->formatExportDuration(
-                                    $registro
-                                        ->segundos_comida
-                                ),
+                            : ($indicadores['comida_incompleta']
+                                ? 'Registro incompleto'
+                                : ($indicadores['comida_no_registrada']
+                                    ? 'No registrada'
+                                    : $this->formatExportDuration($registro->segundos_comida))),
     
                     'trabajado' =>
                         $this->formatExportDuration(
                             $registro
                                 ->segundos_trabajados
                         ),
+
+                    'adicional' => $indicadores['adicional'],
+
+                    // Horas requeridas al crear la asistencia, no el rol actual.
+                    // Registros anteriores: conservar las horas del turno histórico.
+                    'jornada_requerida' =>
+                        ($horasRequeridas = (
+                            $registro->jornada_horas_requeridas_snapshot
+                            ?? $registro->turno_horas_jornada_snapshot
+                        )) !== null
+                            ? rtrim(rtrim(number_format((float) $horasRequeridas, 2, '.', ''), '0'), '.') . ' h'
+                            : '—',
     
                     'estado_dia' =>
                         $estadoDia[
@@ -3289,7 +3446,7 @@ class AsistenciasAdminController extends Controller
                         ?? 'Sin cálculo',
     
                     'estado_salida' =>
-                        !$registro
+                        $salidaPosterior['aviso'] ?? (!$registro
                             ->hora_salida
                             ? 'Sin salida'
                             : (
@@ -3298,18 +3455,16 @@ class AsistenciasAdminController extends Controller
                                         ->estado_salida
                                 ]
                                 ?? 'Sin cálculo'
-                            ),
+                            )),
     
                     'estado_comida' =>
                         $minutosComida <= 0
                             ? 'No aplica'
-                            : (
-                                $estadoComida[
-                                    $registro
-                                        ->estado_comida
-                                ]
-                                ?? 'Sin cálculo'
-                            ),
+                            : ($indicadores['comida_incompleta']
+                                ? 'Registro incompleto'
+                                : ($indicadores['comida_no_registrada']
+                                    ? 'No registrada'
+                                    : ($estadoComida[$registro->estado_comida] ?? 'Sin cálculo'))),
     
                     'estado_jornada' =>
                         $estadoJornada[
@@ -3397,6 +3552,30 @@ class AsistenciasAdminController extends Controller
                     )->format('Y-m-d')
                     : null,
     
+            'fecha_inicio_comida' =>
+                $asistencia->hora_inicio_comida
+                    ? Carbon::parse(
+                        $asistencia->hora_inicio_comida,
+                        self::TIMEZONE
+                    )->format('Y-m-d')
+                    : null,
+
+            'fecha_fin_comida' =>
+                $asistencia->hora_fin_comida
+                    ? Carbon::parse(
+                        $asistencia->hora_fin_comida,
+                        self::TIMEZONE
+                    )->format('Y-m-d')
+                    : null,
+
+            'fecha_salida' =>
+                $asistencia->hora_salida
+                    ? Carbon::parse(
+                        $asistencia->hora_salida,
+                        self::TIMEZONE
+                    )->format('Y-m-d')
+                    : null,
+
             'hora_entrada' =>
                 $this->formatHistoryTime(
                     $asistencia->hora_entrada
@@ -3508,6 +3687,10 @@ class AsistenciasAdminController extends Controller
                 'type' => 'date',
             ],
     
+            'fecha_inicio_comida' => ['label' => 'Fecha de inicio de comida', 'type' => 'date'],
+            'fecha_fin_comida' => ['label' => 'Fecha de fin de comida', 'type' => 'date'],
+            'fecha_salida' => ['label' => 'Fecha de salida', 'type' => 'date'],
+
             'hora_entrada' => [
                 'label' => 'Hora de entrada',
                 'type' => 'time',

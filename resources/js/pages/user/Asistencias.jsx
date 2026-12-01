@@ -174,6 +174,16 @@ function esEmpresaReprosisa(nombre) {
     .replace(/[\u0300-\u036f]/g, "").toLowerCase() === "reprosisa";
 }
 
+// Ajuste exclusivamente visual de horarios de turno.
+function formatHoraTurno(value, empresaLaboral = null) {
+  const hora = String(value ?? "").slice(0, 5);
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(hora)) return "—";
+  if (!esEmpresaReprosisa(empresaLaboral)) return hora;
+  const [horas, minutos] = hora.split(":").map(Number);
+  const total = (horas * 60 + minutos - 60 + 1440) % 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
 function formatTime(value, empresaLaboral = null) {
   if (!value) return "—";
 
@@ -192,6 +202,84 @@ function formatTime(value, empresaLaboral = null) {
       hour12: false,
     }
   ).format(date);
+}
+
+// La API de Mi asistencia entrega timestamps ISO 8601 con zona horaria.
+function obtenerFechaHoraAsistencia(value, empresaLaboral = null) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  if (esEmpresaReprosisa(empresaLaboral)) {
+    date.setTime(date.getTime() - 3600000);
+  }
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  }).formatToParts(date);
+  const p = Object.fromEntries(parts.map(({type, value}) => [type, value]));
+  return {
+    fecha: `${p.year}-${p.month}-${p.day}`,
+    hora: `${p.hour}:${p.minute}:${p.second}`,
+    dia: Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day)) / 86400000,
+  };
+}
+
+function avisoSalidaPosterior(item) {
+  const empresa = item?.empresa_laboral?.nombre;
+  const entrada = obtenerFechaHoraAsistencia(item?.hora_entrada, empresa);
+  const salida = obtenerFechaHoraAsistencia(item?.hora_salida, empresa);
+  if (!entrada || !salida) return null;
+  const dias = salida.dia - entrada.dia;
+  const inicio = String(item?.turno?.hora_inicio ?? "").slice(0, 5);
+  const fin = String(item?.turno?.hora_fin ?? "").slice(0, 5);
+  const conocido = /^\d{2}:\d{2}$/.test(inicio) && /^\d{2}:\d{2}$/.test(fin);
+  if (dias <= 0 || (dias === 1 && (!conocido || fin < inicio))) return null;
+  return `Registrada ${dias} ${dias === 1 ? "día" : "días"} después`;
+}
+
+function HoraAsistenciaConFecha({
+  value,
+  horaEntrada = null,
+  empresaLaboral = null,
+  mostrarFecha = false,
+}) {
+  if (!value) return "—";
+
+  const reprosisa = esEmpresaReprosisa(empresaLaboral);
+  const horario = obtenerFechaHoraAsistencia(value, empresaLaboral);
+  const entrada = obtenerFechaHoraAsistencia(horaEntrada, empresaLaboral);
+  const horarioCdmx = obtenerFechaHoraAsistencia(value);
+
+  if (!horario) {
+    return formatTime(value, empresaLaboral);
+  }
+
+  const diasDiferencia = entrada ? horario.dia - entrada.dia : 0;
+  const fechaDiferente = diasDiferencia !== 0;
+
+  return (
+    <div style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 3, whiteSpace: "nowrap" }}>
+      <span>{horario.hora}</span>
+      {(mostrarFecha || fechaDiferente) && (
+        <span style={{ fontSize: 11, fontWeight: 700, color: fechaDiferente ? "#b45309" : "#64748b" }}>
+          {horario.fecha.split("-").reverse().join("/")}
+        </span>
+      )}
+      {diasDiferencia > 0 && (
+        <span style={{ fontSize: 10, fontWeight: 700, color: "#b45309", background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 6, padding: "2px 6px" }}>
+          +{diasDiferencia} {diasDiferencia === 1 ? "día" : "días"}
+        </span>
+      )}
+      {reprosisa && horarioCdmx && (
+        <span style={{ color: "#64748b", fontSize: 10, fontWeight: 400 }}>
+          {mostrarFecha || fechaDiferente || horarioCdmx.fecha !== horario.fecha
+            ? `${horarioCdmx.fecha.split("-").reverse().join("/")} `
+            : ""}
+          {horarioCdmx.hora} CDMX
+        </span>
+      )}
+    </div>
+  );
 }
 
 function formatDateTime(value) {
@@ -319,6 +407,44 @@ function formatSeconds(value) {
   ].join(":");
 }
 
+// Presentación de comida por asistencia: respeta el horario histórico
+// y no calcula ni muestra tiempo adicional en la vista del empleado.
+function obtenerInfoComida(item) {
+  const minutosRaw =
+    item?.turno_minutos_comida_snapshot ??
+    item?.turno?.minutos_comida;
+
+  const minutos = minutosRaw == null ? null : Number(minutosRaw);
+  const tieneConfiguracion = minutos !== null && Number.isFinite(minutos);
+  const asignados = tieneConfiguracion ? Math.max(0, minutos) : null;
+  const tieneSalida = Boolean(item?.hora_salida);
+  const inicio = Boolean(item?.hora_inicio_comida);
+  const fin = Boolean(item?.hora_fin_comida);
+
+  return {
+    minutosAsignados: asignados,
+    noAplica: asignados === 0,
+    noRegistrada: asignados > 0 && tieneSalida && !inicio && !fin,
+    incompleta: asignados > 0 && tieneSalida && inicio !== fin,
+    enCurso: asignados > 0 && inicio && !fin && !tieneSalida,
+    sinIniciar: asignados > 0 && !tieneSalida && !inicio && !fin,
+  };
+}
+
+function mostrarComidaAsistencia(item) {
+  const info = obtenerInfoComida(item);
+  if (info.minutosAsignados === null) return "—";
+  if (info.noAplica) return "No aplica";
+  if (info.noRegistrada) return "No registrada";
+  if (info.incompleta) return "Registro incompleto";
+  if (info.enCurso) return formatDuration(item.hora_inicio_comida);
+  if (info.sinIniciar) return "Sin registrar";
+  if (item?.hora_inicio_comida && item?.hora_fin_comida) {
+    return formatSeconds(item.segundos_comida);
+  }
+  return "—";
+}
+
 function formatEstadoJornada(
   value,
   tieneSalida = false
@@ -374,15 +500,7 @@ function getEstadosAsistencia(item) {
   const tieneSalida =
     !!item?.hora_salida;
 
-  const turnoTieneComida =
-    Number(
-      item?.turno?.minutos_comida ||
-      0
-    ) > 0;
-
-  const comidaAbierta =
-    !!item?.hora_inicio_comida &&
-    !item?.hora_fin_comida;
+  const infoComida = obtenerInfoComida(item);
 
   const dia = {
     value:
@@ -422,8 +540,9 @@ function getEstadosAsistencia(item) {
           : "neutral",
   };
 
+  const avisoSalida = avisoSalidaPosterior(item);
   const salida = {
-    value:
+    value: avisoSalida || (
       !tieneSalida
         ? "En curso"
         : item?.estado_salida ===
@@ -432,10 +551,10 @@ function getEstadosAsistencia(item) {
           : item?.estado_salida ===
               "fuera_horario"
             ? "Fuera de horario"
-            : "Sin cálculo",
+            : "Sin cálculo"),
 
     tone:
-      !tieneSalida
+      avisoSalida ? "warning" : !tieneSalida
         ? "neutral"
         : item?.estado_salida ===
             "dentro_horario"
@@ -451,48 +570,22 @@ function getEstadosAsistencia(item) {
     tone: "neutral",
   };
 
-  if (!turnoTieneComida) {
-    comida = {
-      value: "No aplica",
-      tone: "neutral",
-    };
-  } else if (comidaAbierta) {
-    comida = {
-      value: "En curso",
-      tone: "neutral",
-    };
-  } else if (
-    item?.estado_comida ===
-    "completa"
-  ) {
-    comida = {
-      value: "Completa",
-      tone: "success",
-    };
-  } else if (
-    item?.estado_comida ===
-    "menor"
-  ) {
-    comida = {
-      value: "Menor",
-      tone: "warning",
-    };
-  } else if (
-    item?.estado_comida ===
-    "excedida"
-  ) {
-    comida = {
-      value: "Excedida",
-      tone: "danger",
-    };
-  } else if (
-    !tieneSalida &&
-    !item?.hora_inicio_comida
-  ) {
-    comida = {
-      value: "Sin registrar",
-      tone: "neutral",
-    };
+  if (infoComida.noAplica) {
+    comida = { value: "No aplica", tone: "neutral" };
+  } else if (infoComida.noRegistrada) {
+    comida = { value: "No registrada", tone: "warning" };
+  } else if (infoComida.incompleta) {
+    comida = { value: "Registro incompleto", tone: "warning" };
+  } else if (infoComida.enCurso) {
+    comida = { value: "En curso", tone: "neutral" };
+  } else if (item?.estado_comida === "completa") {
+    comida = { value: "Completa", tone: "success" };
+  } else if (item?.estado_comida === "menor") {
+    comida = { value: "Menor", tone: "warning" };
+  } else if (item?.estado_comida === "excedida") {
+    comida = { value: "Excedida", tone: "danger" };
+  } else if (infoComida.sinIniciar) {
+    comida = { value: "Sin registrar", tone: "neutral" };
   }
 
   const jornada = {
@@ -746,6 +839,9 @@ export default function Asistencias() {
 
   const [saving, setSaving] =
     useState(false);
+
+  // Confirmaciones internas para Mi asistencia y Kiosco.
+  const [confirmacionAccion, setConfirmacionAccion] = useState(null);
 
   const [error, setError] =
     useState("");
@@ -1995,16 +2091,15 @@ export default function Asistencias() {
     );
   }
 
-  async function handleSalida() {
+  async function handleSalida(confirmado = false) {
     if (!canCreate || saving) {
       return;
     }
 
-    const ok = window.confirm(
-      "¿Deseas registrar tu hora de salida ahora?"
-    );
-
-    if (!ok) return;
+    if (confirmado !== true) {
+      setConfirmacionAccion({ tipo: "personal_salida" });
+      return;
+    }
 
     setSaving(true);
     setError("");
@@ -2017,7 +2112,7 @@ export default function Asistencias() {
           {}
         );
 
-      setMessageTone("danger");
+      setMessageTone("success");
 
       setMessage(
         data?.message ||
@@ -2035,16 +2130,15 @@ export default function Asistencias() {
     }
   }
 
-  async function handleInicioComida() {
+  async function handleInicioComida(confirmado = false) {
     if (!canCreate || saving) {
       return;
     }
   
-    const ok = window.confirm(
-      "¿Deseas iniciar tu tiempo de comida ahora?"
-    );
-  
-    if (!ok) return;
+    if (confirmado !== true) {
+      setConfirmacionAccion({ tipo: "personal_inicio" });
+      return;
+    }
   
     setSaving(true);
     setError("");
@@ -2075,16 +2169,15 @@ export default function Asistencias() {
     }
   }
   
-  async function handleFinComida() {
+  async function handleFinComida(confirmado = false) {
     if (!canCreate || saving) {
       return;
     }
   
-    const ok = window.confirm(
-      "¿Deseas finalizar tu tiempo de comida ahora?"
-    );
-  
-    if (!ok) return;
+    if (confirmado !== true) {
+      setConfirmacionAccion({ tipo: "personal_fin" });
+      return;
+    }
   
     setSaving(true);
     setError("");
@@ -2144,7 +2237,8 @@ export default function Asistencias() {
   }
   
   async function handleKioscoInicioComida(
-    user
+    user,
+    confirmado = false
   ) {
     if (
       !canKiosco ||
@@ -2153,11 +2247,10 @@ export default function Asistencias() {
       return;
     }
   
-    const ok = window.confirm(
-      `¿Deseas iniciar el tiempo de comida de ${user.name}?`
-    );
-  
-    if (!ok) return;
+    if (confirmado !== true) {
+      setConfirmacionAccion({ tipo: "kiosco_inicio", user });
+      return;
+    }
   
     setKioscoSavingUserId(
       user.id
@@ -2194,7 +2287,8 @@ export default function Asistencias() {
   }
   
   async function handleKioscoFinComida(
-    user
+    user,
+    confirmado = false
   ) {
     if (
       !canKiosco ||
@@ -2203,11 +2297,10 @@ export default function Asistencias() {
       return;
     }
   
-    const ok = window.confirm(
-      `¿Deseas finalizar el tiempo de comida de ${user.name}?`
-    );
-  
-    if (!ok) return;
+    if (confirmado !== true) {
+      setConfirmacionAccion({ tipo: "kiosco_fin", user });
+      return;
+    }
   
     setKioscoSavingUserId(
       user.id
@@ -2244,7 +2337,8 @@ export default function Asistencias() {
   }
 
   async function handleKioscoSalida(
-    user
+    user,
+    confirmado = false
   ) {
     if (
       !canKiosco ||
@@ -2253,11 +2347,10 @@ export default function Asistencias() {
       return;
     }
   
-    const ok = window.confirm(
-      `¿Deseas registrar la salida de ${user.name}?`
-    );
-  
-    if (!ok) return;
+    if (confirmado !== true) {
+      setConfirmacionAccion({ tipo: "kiosco_salida", user });
+      return;
+    }
   
     setKioscoSavingUserId(
       user.id
@@ -2273,7 +2366,7 @@ export default function Asistencias() {
           {}
         );
   
-      setMessageTone("danger");
+      setMessageTone("success");
 
       setMessage(
         data?.message ||
@@ -2377,6 +2470,10 @@ export default function Asistencias() {
         )
       : null;
 
+  const detalleInfoComida = detailItem
+    ? obtenerInfoComida(detailItem)
+    : null;
+
   const puedeVerFirmaDetalle =
     detailItem?.puede_ver_firma ===
     true;
@@ -2415,6 +2512,48 @@ export default function Asistencias() {
     setMostrarFotoDetalle(false);
     setMostrarFirmaDetalle(false);
     setDetailItem(null);
+  }
+
+  const confirmacionEsSalida = confirmacionAccion?.tipo?.endsWith("salida");
+  const confirmacionEsKiosco = confirmacionAccion?.tipo?.startsWith("kiosco");
+  const nombreConfirmacion = confirmacionAccion?.user?.name || "el colaborador";
+  const confirmacionEsInicio = confirmacionAccion?.tipo?.endsWith("inicio");
+  const confirmacionTitulo = confirmacionEsSalida
+    ? "Registrar salida de la jornada"
+    : confirmacionEsInicio
+      ? "Iniciar tiempo de comida"
+      : "Terminar tiempo de comida";
+  const confirmacionDescripcion = confirmacionEsSalida
+    ? (confirmacionEsKiosco
+        ? `¿Deseas registrar la salida de ${nombreConfirmacion}?`
+        : "¿Estás seguro de que deseas finalizar tu jornada laboral?")
+    : confirmacionEsInicio
+      ? (confirmacionEsKiosco
+          ? `¿Deseas iniciar el tiempo de comida de ${nombreConfirmacion}?`
+          : "¿Deseas iniciar tu tiempo de comida?")
+      : (confirmacionEsKiosco
+          ? `¿Deseas terminar el tiempo de comida de ${nombreConfirmacion}?`
+          : "¿Deseas terminar tu tiempo de comida?");
+  const confirmacionBoton = confirmacionEsSalida
+    ? "Sí, registrar salida"
+    : confirmacionEsInicio
+      ? "Sí, iniciar comida"
+      : "Sí, terminar comida";
+  const confirmacionOcupada = saving || entradaSaving || !!kioscoSavingUserId;
+
+  function aceptarConfirmacionAccion() {
+    if (!confirmacionAccion || confirmacionOcupada) return;
+    const { tipo, user } = confirmacionAccion;
+    setConfirmacionAccion(null);
+    switch (tipo) {
+      case "personal_inicio": handleInicioComida(true); break;
+      case "personal_fin": handleFinComida(true); break;
+      case "personal_salida": handleSalida(true); break;
+      case "kiosco_inicio": handleKioscoInicioComida(user, true); break;
+      case "kiosco_fin": handleKioscoFinComida(user, true); break;
+      case "kiosco_salida": handleKioscoSalida(user, true); break;
+      default: break;
+    }
   }
 
   const S = {
@@ -3441,17 +3580,6 @@ export default function Asistencias() {
                     const tieneSalida =
                       !!item.hora_salida;
 
-                    const turnoTieneComida =
-                      Number(
-                        item.turno
-                          ?.minutos_comida ||
-                          0
-                      ) > 0;
-
-                    const comidaAbierta =
-                      !!item.hora_inicio_comida &&
-                      !item.hora_fin_comida;
-
                     const estados =
                       getEstadosAsistencia(
                         item
@@ -3471,22 +3599,52 @@ export default function Asistencias() {
                         </td>
 
                         <td style={S.td}>
-                          {!turnoTieneComida
-                            ? "No aplica"
-                            : comidaAbierta
-                              ? formatDuration(
-                                  item.hora_inicio_comida
-                                )
-                              : item.hora_inicio_comida
-                                ? formatSeconds(
-                                    item.segundos_comida
-                                  )
-                                : "00:00:00"}
+                          {(() => {
+                            const info = obtenerInfoComida(item);
+                            const advertencia = info.noRegistrada || info.incompleta;
+                            const empresa = item?.empresa_laboral?.nombre;
+                            const entrada = obtenerFechaHoraAsistencia(item.hora_entrada, empresa);
+                            const comidasPosteriores = [
+                              { label: "Inicio", value: item.hora_inicio_comida },
+                              { label: "Fin", value: item.hora_fin_comida },
+                            ].filter(({ value }) => {
+                              const horario = obtenerFechaHoraAsistencia(value, empresa);
+                              return entrada && horario && horario.dia > entrada.dia;
+                            });
+                            return (
+                              <div style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 5 }}>
+                              <span
+                                style={advertencia ? {
+                                  display: "inline-block",
+                                  padding: "5px 8px",
+                                  borderRadius: 999,
+                                  background: "#fffbeb",
+                                  border: "1px solid #fde68a",
+                                  color: "#92400e",
+                                  fontSize: 11,
+                                  fontWeight: 800,
+                                  whiteSpace: "nowrap",
+                                } : undefined}
+                              >
+                                {mostrarComidaAsistencia(item)}
+                              </span>
+                              {comidasPosteriores.length > 0 && (
+                                <div style={{ display: "flex", justifyContent: "center", alignItems: "flex-start", gap: 8 }}>
+                                  {comidasPosteriores.map(({ label, value }) => (
+                                    <div key={label} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 2 }}>
+                                      <span style={{ fontSize: 10, color: "#64748b" }}>{label}</span>
+                                      <HoraAsistenciaConFecha value={value} horaEntrada={item.hora_entrada} empresaLaboral={empresa} />
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         <td style={S.td}>
-                          {formatTime(
-                            item.hora_salida, item?.empresa_laboral?.nombre)}
+                          <HoraAsistenciaConFecha value={item.hora_salida} horaEntrada={item.hora_entrada} empresaLaboral={item?.empresa_laboral?.nombre} />
                         </td>
 
                         <td style={S.td}>
@@ -3728,6 +3886,14 @@ export default function Asistencias() {
                     asistenciaActual?.turno ||
                     asistenciaHoy?.turno ||
                     user.turno;
+
+                  const asistenciaMostrada = asistenciaActual?.turno
+                    ? asistenciaActual
+                    : asistenciaHoy?.turno ? asistenciaHoy : null;
+                  const empresaLaboralMostrada = asistenciaMostrada
+                    ? asistenciaMostrada.empresa_laboral?.nombre
+                    : user.empresa_laboral?.nombre;
+                  const esReprosisaKiosco = esEmpresaReprosisa(empresaLaboralMostrada);
                   
                   const minutosComidaTurno =
                     Number(
@@ -3808,23 +3974,17 @@ export default function Asistencias() {
                         {turnoMostrado ? (
                           <div>
                             <b>Horario:</b>{" "}
-                            {String(
-                              turnoMostrado
-                                .hora_inicio ||
-                                ""
-                            ).slice(
-                              0,
-                              5
-                            )}
+                            {formatHoraTurno(turnoMostrado.hora_inicio, empresaLaboralMostrada)}
                             {" - "}
-                            {String(
-                              turnoMostrado
-                                .hora_fin ||
-                                ""
-                            ).slice(
-                              0,
-                              5
-                            )}
+                            {formatHoraTurno(turnoMostrado.hora_fin, empresaLaboralMostrada)}
+                            {esReprosisaKiosco ? (
+                              <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
+                                <b>Horario CDMX:</b>{" "}
+                                {formatHoraTurno(turnoMostrado.hora_inicio)}
+                                {" - "}
+                                {formatHoraTurno(turnoMostrado.hora_fin)}
+                              </div>
+                            ) : null}
                           </div>
                         ) : null}
       
@@ -4340,11 +4500,11 @@ export default function Asistencias() {
                     S.detailValue
                   }
                 >
-                  {detailItem.turno
-                    ?.horas_jornada !==
-                  undefined
-                    ? `${detailItem.turno.horas_jornada} h`
-                    : "—"}
+                  {detailItem.jornada_horas_requeridas != null
+                    ? `${Number(detailItem.jornada_horas_requeridas)} h`
+                    : detailItem.turno?.horas_jornada != null
+                      ? `${Number(detailItem.turno.horas_jornada)} h`
+                      : "—"}
                 </div>
               </div>
 
@@ -4393,8 +4553,7 @@ export default function Asistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  {formatTime(
-                    detailItem.hora_entrada, detailItem?.empresa_laboral?.nombre)}
+                  <HoraAsistenciaConFecha value={detailItem.hora_entrada} mostrarFecha={true} empresaLaboral={detailItem?.empresa_laboral?.nombre} />
                 </div>
               </div>
 
@@ -4404,9 +4563,11 @@ export default function Asistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  {formatTime(
-                    detailItem
-                      .hora_inicio_comida, detailItem?.empresa_laboral?.nombre)}
+                  <HoraAsistenciaConFecha
+                    value={detailItem.hora_inicio_comida}
+                    horaEntrada={detailItem.hora_entrada}
+                    empresaLaboral={detailItem?.empresa_laboral?.nombre}
+                  />
                 </div>
               </div>
 
@@ -4416,9 +4577,11 @@ export default function Asistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  {formatTime(
-                    detailItem
-                      .hora_fin_comida, detailItem?.empresa_laboral?.nombre)}
+                  <HoraAsistenciaConFecha
+                    value={detailItem.hora_fin_comida}
+                    horaEntrada={detailItem.hora_entrada}
+                    empresaLaboral={detailItem?.empresa_laboral?.nombre}
+                  />
                 </div>
               </div>
 
@@ -4428,8 +4591,7 @@ export default function Asistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  {formatTime(
-                    detailItem.hora_salida, detailItem?.empresa_laboral?.nombre)}
+                  <HoraAsistenciaConFecha value={detailItem.hora_salida} horaEntrada={detailItem.hora_entrada} mostrarFecha={true} empresaLaboral={detailItem?.empresa_laboral?.nombre} />
                 </div>
               </div>
 
@@ -4457,22 +4619,13 @@ export default function Asistencias() {
                 </div>
 
                 <div style={S.detailValue}>
-                  {Number(
-                    detailItem.turno
-                      ?.minutos_comida ||
-                      0
-                  ) <= 0
-                    ? "No aplica"
-                    : detailItem
-                          .hora_inicio_comida
-                      ? detailItem
-                          .hora_fin_comida
-                        ? formatSeconds(
-                            detailItem
-                              .segundos_comida
-                          )
-                        : "En curso"
-                      : "00:00:00"}
+                  <span style={
+                    detalleInfoComida?.noRegistrada || detalleInfoComida?.incompleta
+                      ? { color: "#b45309" }
+                      : undefined
+                  }>
+                    {mostrarComidaAsistencia(detailItem)}
+                  </span>
                 </div>
               </div>
 
@@ -4490,7 +4643,43 @@ export default function Asistencias() {
                     : "En curso"}
                 </div>
               </div>
+              <div style={S.detailBox}>
+                <div style={S.detailLabel}>
+                  Comida asignada
+                </div>
+                <div style={S.detailValue}>
+                  {detalleInfoComida?.minutosAsignados == null
+                    ? "—"
+                    : detalleInfoComida.minutosAsignados > 0
+                      ? `${detalleInfoComida.minutosAsignados} minutos`
+                      : "No aplica"}
+                </div>
+              </div>
             </div>
+
+            {(detalleInfoComida?.noRegistrada || detalleInfoComida?.incompleta) && (
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: "10px 12px",
+                  border: "1px solid #fde68a",
+                  borderRadius: 10,
+                  background: "#fffbeb",
+                  color: "#92400e",
+                  fontSize: 12,
+                  lineHeight: 1.5,
+                }}
+              >
+                <i className="fa-solid fa-utensils" style={{ marginRight: 8 }} />
+                <strong>{detalleInfoComida.noRegistrada
+                  ? "Comida no registrada."
+                  : "Registro de comida incompleto."}</strong>{" "}
+                Este turno contempla {detalleInfoComida.minutosAsignados} minutos de comida.
+                {detalleInfoComida.noRegistrada
+                  ? " No existe un descanso registrado en esta asistencia."
+                  : " No se registraron correctamente el inicio y el fin del descanso."}
+              </div>
+            )}
 
             <div
               style={{
@@ -5539,6 +5728,109 @@ export default function Asistencias() {
                 {entradaSaving
                   ? "Registrando..."
                   : "Registrar entrada"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {confirmacionAccion ? (
+        <div
+          style={{ ...S.modalBackdrop, zIndex: 120 }}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !confirmacionOcupada) {
+              setConfirmacionAccion(null);
+            }
+          }}
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="titulo-confirmacion-asistencia"
+            aria-describedby="descripcion-confirmacion-asistencia"
+            style={{ ...S.modal, maxWidth: 440, padding: 22 }}
+          >
+            <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+              <span
+                aria-hidden="true"
+                style={{
+                  display: "grid", placeItems: "center", flexShrink: 0,
+                  width: 44, height: 44, borderRadius: 12,
+                  background: confirmacionEsSalida ? "#fef2f2" : "#fff7ed",
+                  color: confirmacionEsSalida ? "#b91c1c" : "#c2410c",
+                  fontSize: 20,
+                }}
+              >
+                <i className={confirmacionEsSalida
+                  ? "fa-solid fa-right-from-bracket"
+                  : "fa-solid fa-utensils"} />
+              </span>
+              <h2 id="titulo-confirmacion-asistencia" style={{
+                margin: 0, fontSize: 19, fontWeight: 900, color: "#0f172a"
+              }}>
+                {confirmacionTitulo}
+              </h2>
+            </div>
+
+            <p id="descripcion-confirmacion-asistencia" style={{
+              fontSize: 14, color: "#334155", lineHeight: 1.55, margin: "18px 0 0"
+            }}>
+              {confirmacionDescripcion}
+            </p>
+
+            <div style={{
+              marginTop: 16, padding: "12px 14px", borderRadius: 10,
+              border: confirmacionEsSalida ? "1px solid #fecaca" : "1px solid #fed7aa",
+              background: confirmacionEsSalida ? "#fef2f2" : "#fff7ed",
+              color: confirmacionEsSalida ? "#991b1b" : "#9a3412",
+              lineHeight: 1.5, fontSize: 13, fontWeight: 700,
+            }}>
+              {confirmacionEsSalida ? (
+                <>
+                  <strong>¡Atención!</strong>{" "}
+                  {confirmacionEsKiosco
+                    ? "Esta acción finalizará la jornada laboral del empleado."
+                    : "Esta acción finalizará tu jornada laboral."}
+                  {((confirmacionEsKiosco
+                    ? !!confirmacionAccion.user?.asistencia_actual?.hora_inicio_comida &&
+                      !confirmacionAccion.user?.asistencia_actual?.hora_fin_comida
+                    : comidaEnCurso)) ? (
+                    <div style={{ marginTop: 7 }}>
+                      {confirmacionEsKiosco
+                        ? "Si únicamente deseas terminar el tiempo de comida del empleado, presiona"
+                        : "Si únicamente deseas terminar tu comida, presiona"}
+                      <strong> Cancelar</strong> y utiliza el botón <strong>Terminar comida</strong>.
+                      <div style={{ marginTop: 7 }}>
+                        {confirmacionEsKiosco
+                          ? "El tiempo de comida del empleado sigue en curso. Si registras su salida, también se cerrará ese tiempo de comida."
+                          : "Tu tiempo de comida sigue en curso. Si registras la salida, también se cerrará ese tiempo de comida."}
+                      </div>
+                    </div>
+                  ) : null}
+                </>
+              ) : confirmacionEsInicio
+                ? (confirmacionEsKiosco
+                    ? "Se registrará el inicio del descanso para comer. La jornada laboral del empleado continuará abierta."
+                    : "Se registrará el inicio del descanso para comer. Tu jornada laboral continuará abierta.")
+                : (confirmacionEsKiosco
+                    ? "Se finalizará únicamente el tiempo de comida. La jornada laboral del empleado continuará abierta."
+                    : "Se finalizará únicamente el tiempo de comida. Tu jornada laboral continuará abierta.")}
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap", gap: 9, marginTop: 22 }}>
+              <button type="button" disabled={confirmacionOcupada}
+                onClick={() => setConfirmacionAccion(null)}
+                style={{ minHeight: 44, padding: "10px 16px", borderRadius: 10,
+                  border: "1px solid #cbd5e1", background: "#fff", color: "#334155",
+                  fontWeight: 800, cursor: "pointer" }}>
+                Cancelar
+              </button>
+              <button type="button" disabled={confirmacionOcupada}
+                onClick={aceptarConfirmacionAccion}
+                style={{ minHeight: 44, padding: "10px 16px", borderRadius: 10,
+                  border: "none", background: confirmacionEsSalida ? "#dc2626" : "#d97706",
+                  color: "#fff", fontWeight: 900, cursor: "pointer" }}>
+                {confirmacionBoton}
               </button>
             </div>
           </div>

@@ -10,6 +10,7 @@ use App\Models\AsistenciaIncidencia;
 use App\Models\AsistenciaEntradaIncidencia;
 use Carbon\Carbon;
 use App\Support\Asistencias\CalculadoraJornada;
+use App\Support\Asistencias\HorarioSemanalTurno;
 use Illuminate\Http\Request;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Storage;
@@ -230,6 +231,15 @@ class AsistenciasController extends Controller
                 $asistencia
                     ->tipo_trabajo_snapshot,
 
+            // Horas requeridas al momento de registrar esta asistencia.
+            // El turno conserva sus horas originales para las otras reglas.
+            'jornada_horas_requeridas' =>
+                $asistencia->jornada_horas_requeridas_snapshot !== null
+                    ? (float) $asistencia->jornada_horas_requeridas_snapshot
+                    : ($asistencia->turno_horas_jornada_snapshot !== null
+                        ? (float) $asistencia->turno_horas_jornada_snapshot
+                        : ($turno ? (float) $turno->horas_jornada : null)),
+
             'turno' => $turno
                 ? [
                     'id' => $turno->id,
@@ -350,6 +360,9 @@ class AsistenciasController extends Controller
         // Sólo el turno vigente define si hoy es laborable.
         $configHoy = $this->getCurrentControlAcceso($user->id);
         $turnoHoy = $configHoy?->turno;
+        if ($turnoHoy) {
+            $turnoHoy = HorarioSemanalTurno::turnoEfectivo($turnoHoy, now(self::TIMEZONE));
+        }
         $diaNoLaborableHoy = $turnoHoy
             ? $this->getEstadoDia(now(self::TIMEZONE), $turnoHoy) === 'fuera_dia_laborable'
             : false;
@@ -686,6 +699,12 @@ class AsistenciasController extends Controller
             7 => 'domingo',
         };
     
+        // Al consultar descansos (incluidos históricos) se usa la vigencia
+        // correspondiente a la fecha consultada. Para snapshots no se recalcula.
+        if ($turno instanceof \App\Models\Turno) {
+            $turno = HorarioSemanalTurno::turnoEfectivo($turno, $momento);
+        }
+
         $esLaborable =
             (bool) (
                 $turno->{$campoDia}
@@ -954,6 +973,10 @@ class AsistenciasController extends Controller
         
         $fechaActual =
             $ahora->toDateString();
+
+        // Configuración efectiva del día de entrada (sin alterar el turno base).
+        // El snapshot conservará esta configuración durante toda la asistencia.
+        $turno = HorarioSemanalTurno::turnoEfectivo($turno, $ahora);
         
         /*
          * No permitir registrar entrada
@@ -1135,6 +1158,10 @@ class AsistenciasController extends Controller
             'turno_hora_fin_snapshot' =>
                 $turno->hora_fin,
             
+            'jornada_es_becario_snapshot' => $user->hasRole('Asistencia_becario'),
+            'jornada_horas_requeridas_snapshot' => $user->hasRole('Asistencia_becario')
+                ? min(5.0, (float) $turno->horas_jornada) : $turno->horas_jornada,
+
             'turno_horas_jornada_snapshot' =>
                 $turno->horas_jornada,
             
@@ -1427,12 +1454,14 @@ class AsistenciasController extends Controller
          * Si el turno lo permite, hasta los minutos autorizados de comida
          * se suman solo para acreditar el cumplimiento (no para excedentes).
          */
-        $calculoJornada = CalculadoraJornada::calcular(
+        $calculoJornada = CalculadoraJornada::calcularParaFecha(
+            $asistencia->fecha->toDateString(),
             $segundosPresencia,
             $segundosComida,
             (float) $turno->horas_jornada,
             (bool) $turno->comida_cuenta_jornada,
-            (int) $turno->minutos_comida
+            (int) $turno->minutos_comida,
+            (bool) $asistencia->jornada_es_becario_snapshot
         );
         $segundosTrabajados = $calculoJornada['segundos_trabajados'];
         $estadoJornada = $calculoJornada['estado_jornada'];
@@ -2034,12 +2063,14 @@ class AsistenciasController extends Controller
              * Misma regla que en la salida: trabajo efectivo, comida
              * reconocida para el cumplimiento y tolerancia de 60 minutos.
              */
-            $calculoJornada = CalculadoraJornada::calcular(
+            $calculoJornada = CalculadoraJornada::calcularParaFecha(
+                $asistencia->fecha->toDateString(),
                 $segundosPresencia,
                 $segundosComidaCalculo,
                 (float) $turno->horas_jornada,
                 (bool) $turno->comida_cuenta_jornada,
-                (int) $turno->minutos_comida
+                (int) $turno->minutos_comida,
+                (bool) $asistencia->jornada_es_becario_snapshot
             );
             $segundosTrabajados = $calculoJornada['segundos_trabajados'];
             $estadoJornada = $calculoJornada['estado_jornada'];

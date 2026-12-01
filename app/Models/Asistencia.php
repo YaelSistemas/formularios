@@ -47,6 +47,8 @@ class Asistencia extends Model
         'turno_hora_inicio_snapshot',
         'turno_hora_fin_snapshot',
         'turno_horas_jornada_snapshot',
+        'jornada_es_becario_snapshot',
+        'jornada_horas_requeridas_snapshot',
         'turno_minutos_comida_snapshot',
         'turno_comida_cuenta_jornada_snapshot',
 
@@ -86,6 +88,7 @@ class Asistencia extends Model
 
     protected $casts = [
         'fecha' => 'date',
+        'jornada_es_becario_snapshot' => 'boolean',
         'hora_entrada' => 'datetime',
         'hora_salida' => 'datetime',
     

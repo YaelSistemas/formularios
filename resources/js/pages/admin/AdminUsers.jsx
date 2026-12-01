@@ -352,11 +352,26 @@ export default function AdminUsers() {
   const [fControlFechaInicio, setFControlFechaInicio] = useState("");
   const [fControlFechaFin, setFControlFechaFin] = useState("");
 
+  const [originalControl, setOriginalControl] = useState(null);
+  const hoyCDMX = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Mexico_City", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date()).reduce((a, p) => ({ ...a, [p.type]: p.value }), {});
+  const hoy = `${hoyCDMX.year}-${hoyCDMX.month}-${hoyCDMX.day}`;
+  const controlProtegido = !!originalControl && (originalControl.fecha_inicio > hoy || (!!originalControl.fecha_fin && originalControl.fecha_fin < hoy) || originalControl.turno?.nombre_historico != null);
+  const turnosAsignables = turnosAll.filter(t => {
+    if (!(t.activo === true || Number(t.activo) === 1) || t.nombre_historico != null) return false;
+    const inicio = originalControl ? hoy : fControlFechaInicio;
+    const desde = String(t.vigente_desde || "").slice(0, 10);
+    const hasta = String(t.vigente_hasta || "").slice(0, 10);
+    const posibleInicio = originalControl ? new Date(Date.parse(hoy + "T00:00:00Z") + 86400000).toISOString().slice(0,10) : inicio;
+    return (!inicio || !desde || desde <= posibleInicio) && (!hasta || (inicio <= hasta && !!fControlFechaFin && fControlFechaFin <= hasta));
+  });
+  const turnoOriginal = originalControl?.turno;
+  const turnoOpciones = turnoOriginal && !turnosAsignables.some(t => String(t.id) === String(turnoOriginal.id)) ? [turnoOriginal, ...turnosAsignables] : turnosAsignables;
   const [saving, setSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   const [fieldErrors, setFieldErrors] = useState({});
 
+  const [moduleDetails, setModuleDetails] = useState(null);
   const [openHistoryModal, setOpenHistoryModal] = useState(false);
   const [historyUser, setHistoryUser] = useState(null);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -430,11 +445,7 @@ export default function AdminUsers() {
       setGruposAll(onlyActive(gData?.data));
       setUnidadesServicioAll(onlyActive(usData?.data));
 
-      setTurnosAll(
-        (Array.isArray(turnosData?.turnos) ? turnosData.turnos : []).filter(
-          (turno) => turno?.activo === true || Number(turno?.activo) === 1
-        )
-      );
+      setTurnosAll(Array.isArray(turnosData?.turnos) ? turnosData.turnos : []);
     } finally {
       setLoadingCats(false);
     }
@@ -510,6 +521,7 @@ export default function AdminUsers() {
 
   const resetUserForm = () => {
     setEditingId(null);
+    setOriginalControl(null);
     setFName("");
     setFEmail("");
     setFPassword("");
@@ -588,6 +600,7 @@ export default function AdminUsers() {
 
     const controlAcceso = u?.control_acceso_configuracion || u?.control_acceso_actual || null;
 
+    setOriginalControl(controlAcceso);
     if (controlAcceso) {
       setFControlAccesoEnabled(true);
 
@@ -701,7 +714,7 @@ export default function AdminUsers() {
       errors.grupo = `No se puede ${actionText} el usuario porque falta el grupo.`;
     }
 
-    if (fControlAccesoEnabled) {
+    if (fControlAccesoEnabled && !controlProtegido) {
       if (!fEmpresaLaboral) {
         errors.control_empresa =
           "No se puede guardar la configuración de Control de acceso porque falta la empresa laboral.";
@@ -717,6 +730,9 @@ export default function AdminUsers() {
           "No se puede guardar la configuración de Control de acceso porque falta el turno.";
       }
     
+      if (fTurno && String(originalControl?.turno_id ?? "") !== String(fTurno) && !turnosAsignables.some(t => String(t.id) === String(fTurno))) {
+        errors.control_turno = "Selecciona un turno activo cuya vigencia cubra la asignación.";
+      }
       if (!fTipoTrabajo) {
         errors.control_tipo =
           "No se puede guardar la configuración de Control de acceso porque falta el tipo de trabajo.";
@@ -781,7 +797,7 @@ export default function AdminUsers() {
         unidad_servicio_ids: fUnidadesServicio,
       
         // Configuración laboral independiente para Asistencia.
-        control_acceso: fControlAccesoEnabled
+        control_acceso: fControlAccesoEnabled && !controlProtegido
           ? {
               id: fControlAccesoId || null,
         
@@ -796,6 +812,11 @@ export default function AdminUsers() {
           : null,
       };
 
+      if (originalControl && payload.control_acceso) {
+        const c = payload.control_acceso;
+        const unchanged = ["empresa_id", "unidad_servicio_id", "turno_id", "tipo_trabajo", "fecha_inicio", "fecha_fin"].every(k => String(c[k] ?? "") === String(originalControl[k] ?? "")) && !!c.kiosco_habilitado === !!originalControl.kiosco_habilitado;
+        if (unchanged) delete payload.control_acceso;
+      }
       if (formMode === "create") {
         payload.password = fPassword.trim();
         await apiPost("/admin/users", payload);
@@ -1042,7 +1063,7 @@ export default function AdminUsers() {
     },
     table: {
       width: "100%",
-      minWidth: canViewUserHistory ? 1120 : 980,
+      minWidth: canViewUserHistory ? 1340 : 1190,
       borderCollapse: "separate",
       borderSpacing: 0,
       background: "#fff",
@@ -1531,9 +1552,8 @@ export default function AdminUsers() {
                     <th style={S.th}>Nombre</th>
                     <th style={S.th}>Correo / Usuario</th>
                     <th style={S.th}>Rol</th>
-                    <th style={S.th}>Unidad de servicio</th>
-                    <th style={S.th}>Empresa</th>
-                    <th style={S.th}>Grupo</th>
+                    <th style={{ ...S.th, minWidth: 230 }}>Formularios</th>
+                    <th style={{ ...S.th, minWidth: 230 }}>Control de acceso</th>
                     <th style={S.th}>Estado</th>
                     {canViewUserHistory ? <th style={{ ...S.th, width: 160 }}>Historial</th> : null}
                     {canShowActionsColumn ? <th style={{ ...S.th, width: 120 }}>Acciones</th> : null}
@@ -1562,27 +1582,23 @@ export default function AdminUsers() {
                         </td>
 
                         <td style={S.td}>
-                          <div style={S.badgesWrap}>
-                            {unidadServicioLabels(u).map((label, idx) => (
-                              <Badge key={`${u.id}-us-${idx}`}>{label}</Badge>
-                            ))}
-                          </div>
+                          {u.formularios_habilitado === true || u.formularios_habilitado === 1 ? (
+                            <Btn type="button" variant="default" style={{ padding: "7px 11px", fontSize: 12, borderRadius: 9 }} onClick={() => setModuleDetails({ user: u, module: "formularios" })}>
+                              <i className="fa-solid fa-eye" /> Ver detalles
+                            </Btn>
+                          ) : (
+                            <span style={{ color: "#64748b", fontSize: 12, fontWeight: 600 }}>No habilitado</span>
+                          )}
                         </td>
 
                         <td style={S.td}>
-                          <div style={S.badgesWrap}>
-                            {empresaLabels(u).map((label, idx) => (
-                              <Badge key={`${u.id}-emp-${idx}`}>{label}</Badge>
-                            ))}
-                          </div>
-                        </td>
-
-                        <td style={S.td}>
-                          <div style={S.badgesWrap}>
-                            {grupoLabels(u).map((label, idx) => (
-                              <Badge key={`${u.id}-grp-${idx}`}>{label}</Badge>
-                            ))}
-                          </div>
+                          {u.control_acceso_actual || u.control_acceso_configuracion ? (
+                            <Btn type="button" variant="default" style={{ padding: "7px 11px", fontSize: 12, borderRadius: 9 }} onClick={() => setModuleDetails({ user: u, module: "acceso" })}>
+                              <i className="fa-solid fa-eye" /> Ver detalles
+                            </Btn>
+                          ) : (
+                            <span style={{ color: "#64748b", fontSize: 12, fontWeight: 600 }}>No habilitado</span>
+                          )}
                         </td>
 
                         <td style={S.td}>{activeBadge(u)}</td>
@@ -1647,7 +1663,7 @@ export default function AdminUsers() {
                       <td
                         style={S.td}
                         colSpan={
-                          7 +
+                          6 +
                           (canViewUserHistory ? 1 : 0) +
                           (canShowActionsColumn ? 1 : 0)
                         }
@@ -1676,6 +1692,84 @@ export default function AdminUsers() {
           </>
         )}
       </Card>
+
+      {moduleDetails && (
+        <div style={{ ...S.modalOverlay, zIndex: 120 }} onClick={() => setModuleDetails(null)}>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={moduleDetails.module === "formularios" ? "Detalle de Formularios" : "Detalle de Control de acceso"}
+            style={{ ...S.modal, maxWidth: 660 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={S.modalHeader}>
+              <div>
+                <h3 style={S.modalTitle}>
+                  {moduleDetails.module === "formularios" ? "Configuración de Formularios" : "Configuración de Control de acceso"}
+                </h3>
+                <div style={{ fontSize: 12, color: "#64748b", marginTop: 4 }}>
+                  {moduleDetails.user.name} · {moduleDetails.user.email}
+                </div>
+              </div>
+              <button type="button" style={S.xBtn} onClick={() => setModuleDetails(null)} aria-label="Cerrar detalles">✕</button>
+            </div>
+            <div style={S.modalBody}>
+              {moduleDetails.module === "formularios" ? (
+                <>
+                  {[
+                    { label: "Empresas", values: empresaLabels(moduleDetails.user) },
+                    { label: "Grupos", values: grupoLabels(moduleDetails.user) },
+                    { label: "Unidades de servicio asignadas", values: unidadServicioLabels(moduleDetails.user) },
+                  ].map(({ label, values }) => (
+                    <div key={label} style={{ padding: 13, border: "1px solid #e2e8f0", borderRadius: 12, background: "#f8fafc" }}>
+                      <div style={{ ...S.label, marginBottom: 9 }}>{label}</div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+                        {values.filter((v) => v && v !== "—").length
+                          ? values.filter((v) => v && v !== "—").map((v, i) => (
+                              <span key={`${label}-${i}`} style={{ border: "1px solid #bfdbfe", color: "#1e40af", background: "#eff6ff", borderRadius: 999, padding: "5px 10px", fontSize: 12, fontWeight: 700 }}>{v}</span>
+                            ))
+                          : <span style={{ color: "#64748b" }}>Sin asignaciones</span>}
+                      </div>
+                    </div>
+                  ))}
+                </>
+              ) : (
+                (() => {
+                  const config = moduleDetails.user.control_acceso_actual || moduleDetails.user.control_acceso_configuracion;
+                  if (!config) return <div style={{ color: "#64748b" }}>No habilitado</div>;
+                  const turno = config.turno;
+                  const horario = turno?.hora_inicio && turno?.hora_fin
+                    ? `${String(turno.hora_inicio).slice(0, 5)}–${String(turno.hora_fin).slice(0, 5)}` : "—";
+                  const campos = [
+                    ["Estado de configuración", moduleDetails.user.control_acceso_actual ? "Vigente" : "Sin configuración vigente"],
+                    ["Empresa laboral", config.empresa_laboral?.nombre || "—"],
+                    ["Unidad laboral", config.unidad_laboral?.nombre || "—"],
+                    ["Turno", turno?.nombre || "—"],
+                    ["Horario del turno", horario],
+                    ["Tipo de trabajo", config.tipo_trabajo === "fijo" ? "Fijo" : config.tipo_trabajo === "mixto_salidas" ? "Mixto / Salidas" : config.tipo_trabajo || "—"],
+                    ["Kiosco", config.kiosco_habilitado ? "Habilitado" : "No habilitado"],
+                    ["Vigente desde", config.fecha_inicio || "—"],
+                    ["Vigente hasta", config.fecha_fin || "Sin fecha de terminación"],
+                  ];
+                  return (
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 10 }}>
+                      {campos.map(([label, value]) => (
+                        <div key={label} style={{ padding: 13, border: "1px solid #e2e8f0", borderRadius: 12, background: "#f8fafc" }}>
+                          <div style={{ ...S.label, marginBottom: 6 }}>{label}</div>
+                          <div style={{ fontWeight: 800, color: "#0f172a", fontSize: 13 }}>{value}</div>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()
+              )}
+            </div>
+            <div style={S.modalFooter}>
+              <Btn type="button" variant="primary" onClick={() => setModuleDetails(null)}>Cerrar</Btn>
+            </div>
+          </div>
+        </div>
+      )}
 
       {openForm && (
         <div style={S.modalOverlay} onClick={closeUserModal}>
@@ -2048,7 +2142,8 @@ export default function AdminUsers() {
                 </div>
                 
                 {fControlAccesoEnabled ? (
-                  <>
+                  <fieldset disabled={controlProtegido} style={{ display: "contents", border: 0, padding: 0, margin: 0 }}>
+                    {controlProtegido && <div style={{ gridColumn: "1 / -1", color: "#92400e", fontSize: 13, fontWeight: 700 }}>Configuración histórica o programada protegida. Puedes editar los demás datos del usuario sin modificar esta asignación.</div>}
                     <div style={S.fieldWrap}>
                       <div style={S.label}>
                         Empresa laboral
@@ -2169,12 +2264,13 @@ export default function AdminUsers() {
                           Selecciona un turno
                         </option>
                 
-                        {turnosAll.map((turno) => (
+                        {turnoOpciones.map((turno) => (
                           <option
                             key={turno.id}
                             value={turno.id}
+                            disabled={!turnosAsignables.some(t => String(t.id) === String(turno.id))}
                           >
-                            {turno.nombre} ·{" "}
+                            {turno.nombre} (ID: {turno.id}) · {String(turno.vigente_desde || "").slice(0,10)}{turno.vigente_hasta ? ` a ${String(turno.vigente_hasta).slice(0,10)}` : ""}{turno.nombre_historico != null ? " · Retirado" : !turno.activo ? " · Inactivo" : ""} ·{" "}
                             {String(turno.hora_inicio || "").slice(0, 5)}
                             {" - "}
                             {String(turno.hora_fin || "").slice(0, 5)}
@@ -2231,6 +2327,7 @@ export default function AdminUsers() {
                       <input
                         type="date"
                         value={fControlFechaInicio}
+                        readOnly={!!originalControl}
                         onChange={(e) => {
                           setFControlFechaInicio(e.target.value);
                 
@@ -2341,7 +2438,7 @@ export default function AdminUsers() {
                         otro usuario autorizado registre su entrada o salida.
                       </div>
                     </div>
-                  </>
+                  </fieldset>
                 ) : null}
 
                   <div

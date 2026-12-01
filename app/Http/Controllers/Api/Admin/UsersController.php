@@ -5,6 +5,8 @@ namespace App\Http\Controllers\Api\Admin;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Models\UserHistory;
+use App\Models\Turno;
+use Illuminate\Validation\ValidationException;
 use App\Models\UserControlAcceso;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Http\Request;
@@ -34,7 +36,7 @@ class UsersController extends Controller
                 
                             'unidadServicio:id,nombre,descripcion,activo',
                 
-                            'turno:id,nombre,descripcion,hora_inicio,hora_fin,horas_jornada,minutos_comida,comida_cuenta_jornada,vigente_desde,vigente_hasta,activo',
+                            'turno:id,nombre,nombre_historico,descripcion,hora_inicio,hora_fin,horas_jornada,minutos_comida,comida_cuenta_jornada,vigente_desde,vigente_hasta,activo',
                         ])
                         ->orderByDesc('fecha_inicio')
                         ->orderByDesc('id');
@@ -558,17 +560,16 @@ class UsersController extends Controller
             ],
         ], $messages);
 
-        $this->loadUserRelations($user);
-        $beforeSnapshot = $this->buildUserSnapshot($user);
         $passwordChanged = !empty($data['password'] ?? null);
 
         DB::transaction(function () use (
             $user,
             $data,
             $request,
-            $beforeSnapshot,
             $passwordChanged
         ) {
+            $user = User::query()->lockForUpdate()->findOrFail($user->id);
+            $beforeSnapshot = $this->buildUserSnapshot($user);
             $user->name = trim($data['name']);
             $user->email = trim($data['email']);
             $user->activo = (bool) $data['activo'];
@@ -621,6 +622,7 @@ class UsersController extends Controller
             }
         });
 
+        $user->refresh();
         return response()->json([
             'ok' => true,
             'user' => [
@@ -1037,15 +1039,45 @@ class UsersController extends Controller
                     'minutos_comida' => $config->turno->minutos_comida,
                     'comida_cuenta_jornada' => (bool) $config->turno->comida_cuenta_jornada,
                     'activo' => (bool) $config->turno->activo,
+                    'nombre_historico' => $config->turno->nombre_historico,
+                    'vigente_desde' => $config->turno->vigente_desde?->format('Y-m-d'),
+                    'vigente_hasta' => $config->turno->vigente_hasta?->format('Y-m-d'),
                 ]
                 : null,
         ];
+    }
+
+    private function validarTurnoAsignable(int $id, string $inicio, ?string $fin): void
+    {
+        $turno = Turno::query()->lockForUpdate()->findOrFail($id);
+        $desde = $turno->vigente_desde?->format('Y-m-d');
+        $hasta = $turno->vigente_hasta?->format('Y-m-d');
+        if (!$turno->activo || $turno->nombre_historico !== null) {
+            throw ValidationException::withMessages(['control_acceso.turno_id' => 'No se puede asignar un turno inactivo o retirado.']);
+        }
+        if (($desde && $inicio < $desde) || ($hasta && (!$fin || $fin > $hasta || $inicio > $hasta)) || ($fin && $fin < $inicio)) {
+            throw ValidationException::withMessages(['control_acceso.turno_id' => 'La vigencia laboral debe estar completamente dentro de la vigencia del turno.']);
+        }
+    }
+
+    private function protegerPeriodoConRegistros(User $user, string $desde, ?string $hasta = null): void
+    {
+        foreach (['asistencias', 'asistencia_incidencias', 'asistencia_entradas_incidencia'] as $tabla) {
+            $q = DB::table($tabla)->where('user_id', $user->id)->whereDate('fecha', '>=', $desde);
+            if ($hasta) $q->whereDate('fecha', '<=', $hasta);
+            if ($q->exists()) {
+                throw ValidationException::withMessages(['control_acceso' => 'Hay asistencias o incidencias en el periodo afectado. Revisa los registros antes de modificar la asignación.']);
+            }
+        }
     }
 
     private function createControlAcceso(
         User $user,
         array $data
     ): UserControlAcceso {
+        $data['fecha_inicio'] = \Carbon\Carbon::parse($data['fecha_inicio'])->toDateString();
+        $data['fecha_fin'] = empty($data['fecha_fin']) ? null : \Carbon\Carbon::parse($data['fecha_fin'])->toDateString();
+        $this->validarTurnoAsignable((int) $data['turno_id'], $data['fecha_inicio'], $data['fecha_fin']);
         $this->validateControlAccesoOverlap(
             $user,
             $data
@@ -1090,6 +1122,13 @@ class UsersController extends Controller
         array $data
     ): UserControlAcceso {
         $actual = null;
+        $data['fecha_fin'] = empty($data['fecha_fin']) ? null : \Carbon\Carbon::parse($data['fecha_fin'])->toDateString();
+        $data['fecha_inicio'] = \Carbon\Carbon::parse($data['fecha_inicio'])->toDateString();
+        $ultima = UserControlAcceso::query()->where('user_id', $user->id)
+            ->orderByDesc('fecha_inicio')->orderByDesc('id')->lockForUpdate()->first();
+        if ($ultima && (int) ($data['id'] ?? 0) !== (int) $ultima->id) {
+            throw ValidationException::withMessages(['control_acceso.id' => 'La configuración laboral cambió. Actualiza el listado antes de editar.']);
+        }
 
         if (!empty($data['id'])) {
             $actual = UserControlAcceso::query()
@@ -1120,6 +1159,21 @@ class UsersController extends Controller
         $inicioActual = $actual->fecha_inicio->format('Y-m-d');
         $finActual = $actual->fecha_fin?->format('Y-m-d');
 
+        $sinCambios = true;
+        foreach (['empresa_id', 'unidad_servicio_id', 'turno_id', 'tipo_trabajo'] as $campo) {
+            if ((string) $actual->{$campo} !== (string) $data[$campo]) $sinCambios = false;
+        }
+        $sinCambios = $sinCambios && (bool) $actual->kiosco_habilitado === (bool) $data['kiosco_habilitado']
+            && $finActual === $data['fecha_fin'] && $inicioActual === $data['fecha_inicio'];
+        if ($sinCambios) return $actual;
+
+        if ($inicioActual > $hoy) {
+            throw ValidationException::withMessages(['control_acceso' => 'Existe una configuración laboral programada. No se puede modificar desde la edición individual.']);
+        }
+        if ($data['fecha_inicio'] !== $inicioActual) {
+            throw ValidationException::withMessages(['control_acceso.fecha_inicio' => 'No se puede modificar la fecha inicial de una asignación existente.']);
+        }
+
         // No convertir una configuracion ya terminada en la vigente.
         // La interfaz debe editar la configuracion actual, no una anterior.
         if ($finActual !== null && $finActual < $hoy) {
@@ -1139,6 +1193,24 @@ class UsersController extends Controller
         }
 
         if (!$cambiaAsignacion) {
+            $nuevoFin = $data['fecha_fin'];
+            if ($nuevoFin !== $finActual) {
+                $this->validarTurnoAsignable((int) $actual->turno_id, $inicioActual, $nuevoFin);
+                if ($nuevoFin && $nuevoFin < $hoy) {
+                    throw ValidationException::withMessages(['control_acceso.fecha_fin' => 'No se puede cerrar una asignación retroactivamente.']);
+                }
+                $limites = array_values(array_filter([$nuevoFin, $finActual]));
+                sort($limites);
+                $desdeCambio = \Carbon\Carbon::parse($limites[0])->addDay()->toDateString();
+                $this->protegerPeriodoConRegistros($user, $desdeCambio, count($limites) === 2 ? $limites[1] : null);
+            } else {
+                // Cambiar el kiosco no debe revalidar una vigencia antigua, pero
+                // un turno retirado o inactivo no admite modificaciones laborales.
+                $turnoActual = Turno::query()->lockForUpdate()->findOrFail($actual->turno_id);
+                if (!$turnoActual->activo || $turnoActual->nombre_historico !== null) {
+                    throw ValidationException::withMessages(['control_acceso.turno_id' => 'El turno actual no admite modificaciones.']);
+                }
+            }
             // Kiosco y fecha final se pueden actualizar sin producir una
             // nueva asignacion laboral. Nunca sobrescribimos el inicio.
             $ajustes = [
@@ -1160,7 +1232,7 @@ class UsersController extends Controller
         // Las vigencias son por DIA, no por hora. Si ya existe una
         // asistencia o incidencia de hoy, no cambiar la asignacion de
         // ese dia: el siguiente periodo debe comenzar manana.
-        // Las incidencias futuras NO bloquean el cambio laboral.
+        // Los registros futuros del periodo afectado requieren revisión.
         $hayRegistrosHoy = DB::table('asistencias')
             ->where('user_id', $user->id)
             ->whereDate('fecha', $hoy)
@@ -1177,6 +1249,16 @@ class UsersController extends Controller
         $inicioNuevo = $hayRegistrosHoy
             ? \Carbon\Carbon::parse($hoy, 'America/Mexico_City')->addDay()->toDateString()
             : $hoy;
+
+        if ($data['fecha_fin'] !== $finActual) {
+            throw ValidationException::withMessages(['control_acceso.fecha_fin' => 'Modifica la fecha final por separado del cambio de turno o configuración laboral.']);
+        }
+        if (DB::table('asistencias')->where('user_id', $user->id)->whereNull('hora_salida')->exists()) {
+            throw ValidationException::withMessages(['control_acceso' => 'El colaborador tiene una asistencia abierta.']);
+        }
+        $desdeEfectivo = max($inicioActual, $inicioNuevo);
+        $this->validarTurnoAsignable((int) $data['turno_id'], $desdeEfectivo, $finActual);
+        $this->protegerPeriodoConRegistros($user, $desdeEfectivo, $finActual);
 
         if ($inicioActual >= $inicioNuevo) {
             // Es una configuracion creada para hoy (sin registros hoy)
@@ -1290,6 +1372,26 @@ class UsersController extends Controller
                     'La vigencia de esta configuración se cruza con otra configuración laboral del usuario.',
             ]);
         }
+    }
+
+    /** Historial de una reasignación explícita, compatible con la vista actual. */
+    public function registrarHistorialReasignacion(
+        User $user, ?User $actor, UserControlAcceso $anterior,
+        UserControlAcceso $nueva, \App\Models\Turno $origen,
+        \App\Models\Turno $destino, string $corte
+    ): void {
+        $snapshot = $this->buildUserSnapshot($user);
+        $inicio = $anterior->fecha_inicio->format('d/m/Y');
+        $fin = $anterior->fecha_fin?->format('d/m/Y') ?? 'Sin fecha final';
+        $inicioNuevo = $nueva->fecha_inicio->format('d/m/Y');
+        $corteTexto = \Carbon\Carbon::parse($corte)->format('d/m/Y');
+        $this->recordUserHistory($user, $actor, 'updated', $snapshot, [
+            ['field' => 'control_turno', 'label' => 'Turno', 'type' => 'text',
+                'old' => $origen->nombre.' (ID: '.$origen->id.')',
+                'new' => $destino->nombre.' (ID: '.$destino->id.')'],
+            ['field' => 'control_vigencia', 'label' => 'Vigencia de Control de acceso', 'type' => 'text',
+                'old' => "{$inicio} → {$fin}", 'new' => "{$inicio} → {$corteTexto}; nueva: {$inicioNuevo} → {$fin}"],
+        ]);
     }
 
     private function recordUserHistory(

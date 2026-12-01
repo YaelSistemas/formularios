@@ -11,6 +11,7 @@ use App\Models\AsistenciaIncidencia;
 use App\Models\AsistenciaEntradaIncidencia;
 use Carbon\Carbon;
 use App\Support\Asistencias\CalculadoraJornada;
+use App\Support\Asistencias\HorarioSemanalTurno;
 use Illuminate\Http\Request;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Storage;
@@ -33,6 +34,7 @@ class KioscoAsistenciasController extends Controller
             ->with([
                 'user:id,name,email,activo',
                 'unidadServicio:id,nombre',
+                'empresa:id,nombre',
 
                 'turno:id,nombre,hora_inicio,hora_fin,horas_jornada,minutos_comida,comida_cuenta_jornada,lunes,martes,miercoles,jueves,viernes,sabado,domingo,activo',
             ])
@@ -148,29 +150,40 @@ class KioscoAsistenciasController extends Controller
                         )
                         : $config->tipo_trabajo;
 
+                $turnoHoy = $config->turno
+                    ? HorarioSemanalTurno::turnoEfectivo($config->turno, $today)
+                    : null;
+
                 return [
                     'id' => $user->id,
                     'name' => $user->name,
                     'email' => $user->email,
 
+                    'empresa_laboral' => $config->empresa
+                        ? [
+                            'id' => $config->empresa->id,
+                            'nombre' => $config->empresa->nombre,
+                        ]
+                        : null,
+
                     'unidad_laboral' =>
                         $unidadLaboral,
 
-                    'turno' => $config->turno
+                    'turno' => $turnoHoy
                         ? [
-                            'id' => $config->turno->id,
-                            'nombre' => $config->turno->nombre,
-                            'hora_inicio' => $config->turno->hora_inicio,
-                            'hora_fin' => $config->turno->hora_fin,
+                            'id' => $turnoHoy->id,
+                            'nombre' => $turnoHoy->nombre,
+                            'hora_inicio' => $turnoHoy->hora_inicio,
+                            'hora_fin' => $turnoHoy->hora_fin,
 
                             'horas_jornada' =>
-                                (float) $config->turno->horas_jornada,
+                                (float) $turnoHoy->horas_jornada,
 
                             'minutos_comida' =>
-                                (int) $config->turno->minutos_comida,
+                                (int) $turnoHoy->minutos_comida,
 
                             'comida_cuenta_jornada' =>
-                                (bool) $config->turno->comida_cuenta_jornada,
+                                (bool) $turnoHoy->comida_cuenta_jornada,
                         ]
                         : null,
 
@@ -632,6 +645,10 @@ class KioscoAsistenciasController extends Controller
         
         $fechaActual =
             $ahora->toDateString();
+
+        // Configuración efectiva del día de entrada (sin alterar el turno base).
+        // El snapshot conservará esta configuración durante toda la asistencia.
+        $turno = HorarioSemanalTurno::turnoEfectivo($turno, $ahora);
         
         /*
          * No permitir entrada desde Kiosco
@@ -815,6 +832,10 @@ class KioscoAsistenciasController extends Controller
             'turno_hora_fin_snapshot' =>
                 $turno->hora_fin,
             
+            'jornada_es_becario_snapshot' => $user->hasRole('Asistencia_becario'),
+            'jornada_horas_requeridas_snapshot' => $user->hasRole('Asistencia_becario')
+                ? min(5.0, (float) $turno->horas_jornada) : $turno->horas_jornada,
+
             'turno_horas_jornada_snapshot' =>
                 $turno->horas_jornada,
             
@@ -1321,12 +1342,14 @@ class KioscoAsistenciasController extends Controller
              * Misma regla que en la salida: trabajo efectivo, comida
              * reconocida para el cumplimiento y tolerancia de 60 minutos.
              */
-            $calculoJornada = CalculadoraJornada::calcular(
+            $calculoJornada = CalculadoraJornada::calcularParaFecha(
+                $asistencia->fecha->toDateString(),
                 $segundosPresencia,
                 $segundosComida,
                 (float) $turno->horas_jornada,
                 (bool) $turno->comida_cuenta_jornada,
-                (int) $turno->minutos_comida
+                (int) $turno->minutos_comida,
+                (bool) $asistencia->jornada_es_becario_snapshot
             );
             $segundosTrabajados = $calculoJornada['segundos_trabajados'];
             $estadoJornada = $calculoJornada['estado_jornada'];
@@ -1729,6 +1752,12 @@ class KioscoAsistenciasController extends Controller
             7 => 'domingo',
         };
     
+        // Al consultar descansos (incluidos históricos) se usa la vigencia
+        // correspondiente a la fecha consultada. Para snapshots no se recalcula.
+        if ($turno instanceof \App\Models\Turno) {
+            $turno = HorarioSemanalTurno::turnoEfectivo($turno, $momento);
+        }
+
         $esLaborable =
             (bool) (
                 $turno->{$campoDia}

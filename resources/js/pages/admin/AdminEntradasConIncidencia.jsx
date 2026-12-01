@@ -206,7 +206,9 @@ export default function AdminEntradasConIncidencia() {
   const [total, setTotal] = useState(0);
   const [pendientes, setPendientes] = useState(0);
   const [selected, setSelected] = useState(null);
-  const [estadoNuevo, setEstadoNuevo] = useState("visto_bueno");
+  const [estadoNuevo, setEstadoNuevo] = useState("");
+  const [confirmReview, setConfirmReview] = useState(null);
+  const savingRef = React.useRef(false);
   const [observaciones, setObservaciones] = useState("");
   const [touched, setTouched] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -259,10 +261,12 @@ export default function AdminEntradasConIncidencia() {
   };
   const openReview = item => {
     setSelected(item);
-    setEstadoNuevo(item.estado === "pendiente" ? "visto_bueno" : item.estado);
+    setEstadoNuevo("");
+    setConfirmReview(null);
     setObservaciones(""); setTouched(false); setError("");
   };
-  const closeReview = () => { if (!saving) { setSelected(null); setObservaciones(""); setTouched(false); } };
+  const closeReview = () => { if (!savingRef.current) { setConfirmReview(null); setSelected(null); setEstadoNuevo(""); setObservaciones(""); setTouched(false); setError(""); } };
+  const validDecision = ["visto_bueno", "observada", "no_avalada"].includes(estadoNuevo);
   const validReason = observaciones.trim().length >= 5 && observaciones.trim().length <= 2000;
   const reasonError = !observaciones.trim()
     ? "Escribe las observaciones de RH/Nóminas (mínimo 5 caracteres)."
@@ -271,31 +275,36 @@ export default function AdminEntradasConIncidencia() {
       : observaciones.trim().length > 2000
         ? "Máximo 2,000 caracteres."
         : "";
-  const review = async e => {
+  const review = e => {
     e.preventDefault();
     setTouched(true);
-    if (!selected || saving || !validReason) return;
+    if (!selected || savingRef.current || confirmReview || !validDecision || !validReason) return;
     if (selected.asistencia_eliminada) {
       setError(
         "No se puede revisar esta entrada porque la asistencia fue eliminada."
       );
       return;
     }
-    if (!window.confirm("¿Guardar el dictamen administrativo? La asistencia y las incidencias existentes se conservarán.")) return;
+    setError("");
+    setConfirmReview({ id: selected.id, empleado: selected.user?.name || "—", fecha: selected.fecha, estado: estadoNuevo, observaciones: observaciones.trim() });
+  };
+  const saveReview = async () => {
+    if (!confirmReview || savingRef.current || !selected || selected.asistencia_eliminada || selected.id !== confirmReview.id) return;
+    savingRef.current = true;
     setSaving(true); setError(""); setNotice(null);
     try {
       const result = await apiPut(
-        `/admin/entradas-con-incidencia/${selected.id}/revision`,
+        `/admin/entradas-con-incidencia/${confirmReview.id}/revision`,
         {
-          estado: estadoNuevo,
-          observaciones: observaciones.trim(),
+          estado: confirmReview.estado,
+          observaciones: confirmReview.observaciones,
         }
       );
-      setSelected(null); setObservaciones(""); setTouched(false);
+      setSelected(null); setEstadoNuevo(""); setObservaciones(""); setTouched(false);
       setNotice({ type: "success", text: result?.message || "Revisión registrada correctamente." });
       setRefresh(x => x + 1);
     } catch (e) { setError(e?.message || "No se pudo guardar el dictamen."); }
-    finally { setSaving(false); }
+    finally { savingRef.current = false; setSaving(false); setConfirmReview(null); }
   };
   return <div style={S.page}>
     <section style={S.panel}>
@@ -656,7 +665,7 @@ export default function AdminEntradasConIncidencia() {
         </div>
       </div>
     </section>
-    {selected && <div
+    {selected && !confirmReview && <div
       style={{
         position: "fixed",
         inset: 0,
@@ -867,12 +876,15 @@ export default function AdminEntradasConIncidencia() {
                 style={S.input}
                 value={estadoNuevo}
                 onChange={e => setEstadoNuevo(e.target.value)}
-                disabled={saving}
+                aria-invalid={touched && !validDecision}
+                disabled={saving || !!confirmReview}
               >
+                <option value="" disabled>Selecciona un dictamen</option>
                 <option value="visto_bueno">Visto bueno</option>
                 <option value="observada">Observada</option>
                 <option value="no_avalada">No avalada</option>
               </select>
+              {touched && !validDecision && <div style={{ color: "#b91c1c", fontSize: 11, marginTop: 5 }}>Selecciona un dictamen para continuar.</div>}
             </div>
             <div>
               <label
@@ -946,8 +958,8 @@ export default function AdminEntradasConIncidencia() {
               >Cancelar</button>
               <button
                 type="submit"
-                style={{ ...S.primary, opacity: saving ? .65 : 1 }}
-                disabled={saving}
+                style={{ ...S.primary, opacity: saving || !validDecision || !validReason ? .65 : 1, cursor: saving || !validDecision || !validReason ? "not-allowed" : "pointer" }}
+                disabled={saving || !!confirmReview || !validDecision || !validReason}
               >
                 <i
                   className="fa-solid fa-floppy-disk"
@@ -958,6 +970,26 @@ export default function AdminEntradasConIncidencia() {
             </div>
           </form>
         )}
+      </div>
+    </div>}
+    {confirmReview && <div style={{ position: "fixed", inset: 0, zIndex: 1001, background: "rgba(15,23,42,.56)", display: "grid", placeItems: "center", padding: 14 }}>
+      <div role="dialog" aria-modal="true" aria-labelledby="ei-confirm-title" style={{ background: "#fff", borderRadius: 16, padding: 18, width: "100%", maxWidth: 480, maxHeight: "90vh", overflowY: "auto", boxSizing: "border-box", boxShadow: "0 15px 45px rgba(15,23,42,.15)" }}>
+        <h3 id="ei-confirm-title" style={{ margin: "0 0 12px", fontSize: 17, color: "#0f172a" }}><i className="fa-solid fa-clipboard-check" style={{ marginRight: 8, color: "#4f46e5" }} />Confirmar revisión extraordinaria</h3>
+        <p style={{ fontSize: 13, color: "#334155" }}>¿Deseas guardar el dictamen seleccionado para este colaborador?</p>
+        <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 10, padding: 12, display: "grid", gap: 10, fontSize: 13, color: "#0f172a" }}>
+          <div><div style={S.label}>Empleado</div><strong>{confirmReview.empleado}</strong></div>
+          <div><div style={S.label}>Fecha de asistencia</div><strong>{fmt(confirmReview.fecha)}</strong></div>
+          <div><div style={S.label}>Dictamen seleccionado</div><Status value={confirmReview.estado} /></div>
+          <div><div style={S.label}>Observaciones</div><div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 130, overflowY: "auto" }}>{confirmReview.observaciones}</div></div>
+        </div>
+        <div style={{ ...S.alert, marginTop: 12, background: "#fffbeb", border: "1px solid #fde68a", color: "#92400e" }}>
+          <i className="fa-solid fa-circle-info" />
+          La revisión quedará registrada en el historial. No se modificarán las horas trabajadas ni la incidencia original.
+        </div>
+        <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap", gap: 8, marginTop: 16 }}>
+          <button type="button" autoFocus style={S.secondary} disabled={saving} onClick={() => { if (!savingRef.current) setConfirmReview(null); }}>Cancelar</button>
+          <button type="button" style={{ ...S.primary, opacity: saving ? .65 : 1 }} disabled={saving} onClick={saveReview}>{saving ? "Guardando..." : "Confirmar revisión"}</button>
+        </div>
       </div>
     </div>}
   </div>;

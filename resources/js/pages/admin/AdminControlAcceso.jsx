@@ -141,14 +141,19 @@ export default function AdminControlAcceso() {
   const canEdit =
     hasPermission("turnos.edit");
   
+  const canReassign = canEdit && hasPermission("usuarios.edit");
+
   const canDelete =
     hasPermission("turnos.delete");
   
   const canViewHistory =
     hasPermission("turnos.view");
   
+  const canView =
+    hasPermission("turnos.view");
+
   const canShowActionsColumn =
-    canEdit || canDelete;
+    canView || canEdit || canDelete;
 
   /*
   |--------------------------------------------------------------------------
@@ -302,6 +307,52 @@ export default function AdminControlAcceso() {
   |--------------------------------------------------------------------------
   */
 
+  // Un único formulario para datos generales y jornadas semanales.
+  const todayLocalDate = () => {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Mexico_City", year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(new Date());
+    const get = (type) => parts.find((part) => part.type === type)?.value;
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  };
+
+  const makeWeeklyRows = (base) => DAYS.map(([key, dia_nombre], i) => ({
+    dia_semana: i + 1,
+    dia_nombre,
+    laborable: !!base[key],
+    hora_inicio: String(base.hora_inicio || "06:00").slice(0, 5),
+    hora_fin: String(base.hora_fin || "20:00").slice(0, 5),
+    horas_jornada: String(base.horas_jornada ?? "8.00"),
+    minutos_comida: String(base.minutos_comida ?? 60),
+    comida_cuenta_jornada: !!base.comida_cuenta_jornada,
+  }));
+
+  const normalizeWeeklyRows = (rows) => rows.map((dia) => ({
+    dia_semana: Number(dia.dia_semana),
+    laborable: !!dia.laborable,
+    hora_inicio: dia.laborable ? String(dia.hora_inicio || "").slice(0, 5) : null,
+    hora_fin: dia.laborable ? String(dia.hora_fin || "").slice(0, 5) : null,
+    horas_jornada: dia.laborable ? Number(dia.horas_jornada) : null,
+    minutos_comida: dia.laborable ? Number(dia.minutos_comida) : 0,
+    comida_cuenta_jornada: !!dia.laborable && Number(dia.minutos_comida) > 0 && !!dia.comida_cuenta_jornada,
+  }));
+
+  const [weeklyRows, setWeeklyRows] = useState(() => makeWeeklyRows(EMPTY_FORM));
+  const [weeklyOriginal, setWeeklyOriginal] = useState("");
+  const [weeklyDate, setWeeklyDate] = useState("");
+  const [weeklyLoading, setWeeklyLoading] = useState(false);
+  const [weeklyError, setWeeklyError] = useState("");
+  const [weeklyLastDate, setWeeklyLastDate] = useState("");
+
+  const cambiarHorarioDia = (indice, campo, valor) => {
+    setWeeklyRows((anterior) => anterior.map((dia, i) =>
+      i === indice ? { ...dia, [campo]: valor } : dia
+    ));
+    setWeeklyError("");
+  };
+
+  const weeklyChanged = JSON.stringify(normalizeWeeklyRows(weeklyRows)) !== weeklyOriginal;
+
   const [openForm, setOpenForm] =
     useState(false);
 
@@ -353,6 +404,27 @@ export default function AdminControlAcceso() {
     historyError,
     setHistoryError,
   ] = useState("");
+
+  const [retireTurno, setRetireTurno] = useState(null);
+  const [retireName, setRetireName] = useState("");
+  const [retireDate, setRetireDate] = useState("");
+  const [retireSaving, setRetireSaving] = useState(false);
+  const [retireError, setRetireError] = useState("");
+  const isRetired = (row) => row?.nombre_historico != null;
+
+  const [massOpen, setMassOpen] = useState(false);
+  const [massForm, setMassForm] = useState({ origen: "", destino: "", desde: "" });
+  const [massPreview, setMassPreview] = useState(null);
+  const [massSelected, setMassSelected] = useState([]);
+  const [massFilters, setMassFilters] = useState({ empresa: "", unidad: "", tipo: "", activo: "", buscar: "" });
+  const [massBusy, setMassBusy] = useState(false);
+  const [massError, setMassError] = useState("");
+  const [massConfirm, setMassConfirm] = useState(false);
+  const [massResult, setMassResult] = useState(null);
+  const massLock = useRef(false);
+
+  const [historyWeeklyVersions, setHistoryWeeklyVersions] = useState([]);
+  const [historyExpanded, setHistoryExpanded] = useState({});
 
   /*
   |--------------------------------------------------------------------------
@@ -456,6 +528,11 @@ export default function AdminControlAcceso() {
     }
 
     resetForm();
+    setWeeklyRows(makeWeeklyRows(EMPTY_FORM));
+    setWeeklyOriginal("");
+    setWeeklyDate("");
+    setWeeklyError("");
+    setWeeklyLastDate("");
 
     setFormMode(
       "create"
@@ -486,7 +563,11 @@ export default function AdminControlAcceso() {
     );
   };
 
-  const openEdit = (row) => {
+  const openEdit = async (row) => {
+    if (isRetired(row)) {
+      setErr("Este turno está retirado y su configuración histórica está protegida.");
+      return;
+    }
     if (!canEdit) {
       setErr(
         "No tienes permiso para editar turnos."
@@ -495,6 +576,11 @@ export default function AdminControlAcceso() {
     }
 
     resetForm();
+    setWeeklyRows(makeWeeklyRows(EMPTY_FORM));
+    setWeeklyOriginal("");
+    setWeeklyDate("");
+    setWeeklyError("");
+    setWeeklyLastDate("");
 
     setFormMode(
       "edit"
@@ -554,7 +640,35 @@ export default function AdminControlAcceso() {
       activo: !!row.activo,
     });
 
+    setWeeklyRows(makeWeeklyRows(row));
+    setWeeklyOriginal("");
+    setWeeklyDate(todayLocalDate());
+    setWeeklyLastDate("");
+    setWeeklyError("");
     setOpenForm(true);
+    setWeeklyLoading(true);
+    try {
+      const data = await apiGet(`/admin/turnos/${row.id}/horario-semanal`);
+      const values = (data.horarios || []).map((dia) => ({
+        dia_semana: dia.dia_semana,
+        dia_nombre: dia.dia_nombre,
+        laborable: !!dia.laborable,
+        hora_inicio: String(dia.hora_inicio || row.hora_inicio || "").slice(0, 5),
+        hora_fin: String(dia.hora_fin || row.hora_fin || "").slice(0, 5),
+        horas_jornada: String(dia.horas_jornada ?? row.horas_jornada ?? ""),
+        minutos_comida: String(dia.minutos_comida ?? row.minutos_comida ?? 0),
+        comida_cuenta_jornada: !!dia.comida_cuenta_jornada,
+      }));
+      if (values.length !== 7) throw new Error("No se recibieron los siete días.");
+      setWeeklyRows(values);
+      setWeeklyOriginal(JSON.stringify(normalizeWeeklyRows(values)));
+      const fechas = data.fechas_programadas || [];
+      setWeeklyLastDate(fechas.length ? [...fechas].sort().at(-1).slice(0, 10) : "");
+    } catch (e) {
+      setWeeklyError(e?.message || "No se pudo consultar el horario semanal.");
+    } finally {
+      setWeeklyLoading(false);
+    }
   };
 
   const closeModal = () => {
@@ -570,6 +684,8 @@ export default function AdminControlAcceso() {
     setHistoryItems([]);
     setHistoryError("");
     setHistoryLoading(false);
+    setHistoryWeeklyVersions([]);
+    setHistoryExpanded({});
   };
   
   const openHistory = async (row) => {
@@ -582,6 +698,8 @@ export default function AdminControlAcceso() {
   
     setHistoryTurno(row);
     setHistoryItems([]);
+    setHistoryWeeklyVersions([]);
+    setHistoryExpanded({});
     setHistoryError("");
     setOpenHistoryModal(true);
     setHistoryLoading(true);
@@ -597,6 +715,7 @@ export default function AdminControlAcceso() {
           ? data.history
           : []
       );
+      setHistoryWeeklyVersions(Array.isArray(data?.horarios_versiones) ? data.horarios_versiones : []);
     } catch (e) {
       setHistoryError(
         e?.message ||
@@ -696,16 +815,36 @@ export default function AdminControlAcceso() {
         "La vigencia final no puede ser anterior a la inicial.";
     }
 
-    const hasDay =
-      DAYS.some(
-        ([key]) =>
-          !!form[key]
-      );
+    const hasDay = weeklyRows.some((dia) => !!dia.laborable);
 
     if (!hasDay) {
       errors.dias =
         "Selecciona al menos un día laborable.";
     }
+
+    if (weeklyLoading || weeklyRows.length !== 7 || (formMode === "edit" && !weeklyOriginal)) {
+      errors.horarios = "Espera a que termine de cargar el horario semanal.";
+    } else {
+      const normalized = normalizeWeeklyRows(weeklyRows);
+      if (!normalized.some((dia) => dia.laborable)) {
+        errors.horarios = "Selecciona al menos un día laborable.";
+      }
+      for (const dia of normalized) {
+        if (!dia.laborable) continue;
+        if (!dia.hora_inicio || !dia.hora_fin || !Number.isFinite(dia.horas_jornada) ||
+            dia.horas_jornada < 0.25 || dia.horas_jornada > 24 ||
+            !Number.isInteger(dia.minutos_comida) || dia.minutos_comida < 0 || dia.minutos_comida > 600) {
+          errors.horarios = `Revisa la jornada y comida del ${DAYS[dia.dia_semana - 1]?.[1]}.`;
+          break;
+        }
+      }
+      if (formMode === "edit" && weeklyChanged &&
+          (!weeklyDate || weeklyDate < todayLocalDate() ||
+           (weeklyLastDate && weeklyDate <= weeklyLastDate))) {
+        errors.aplicar_desde = "La nueva vigencia debe ser hoy o posterior y después de la última versión programada.";
+      }
+    }
+    setWeeklyError(errors.horarios || errors.aplicar_desde || "");
 
     setFieldErrors(
       errors
@@ -824,6 +963,22 @@ export default function AdminControlAcceso() {
           !!form.activo,
       };
 
+      const horarios = normalizeWeeklyRows(weeklyRows);
+      if (formMode === "create") {
+        // Campos base para compatibilidad con código antiguo y turnos sin versión.
+        const primero = horarios.find((dia) => dia.laborable);
+        payload.hora_inicio = primero.hora_inicio;
+        payload.hora_fin = primero.hora_fin;
+        payload.horas_jornada = primero.horas_jornada;
+        payload.minutos_comida = primero.minutos_comida;
+        payload.comida_cuenta_jornada = primero.comida_cuenta_jornada;
+        DAYS.forEach(([clave], i) => { payload[clave] = horarios[i].laborable; });
+        payload.horarios = horarios;
+      } else if (weeklyChanged) {
+        payload.horarios = horarios;
+        payload.aplicar_desde = weeklyDate;
+      }
+
       if (
         formMode ===
         "create"
@@ -870,6 +1025,10 @@ export default function AdminControlAcceso() {
   const remove = async (
     row
   ) => {
+    if (isRetired(row)) {
+      setErr("No se puede eliminar un turno retirado.");
+      return;
+    }
     if (!canDelete) {
       setErr(
         "No tienes permiso para eliminar turnos."
@@ -915,6 +1074,131 @@ export default function AdminControlAcceso() {
   | Formatos
   |--------------------------------------------------------------------------
   */
+
+  const lastElapsedDate = () => {
+    const date = new Date(`${todayLocalDate()}T00:00:00Z`);
+    date.setUTCDate(date.getUTCDate() - 1);
+    return date.toISOString().slice(0, 10);
+  };
+
+  const maxRetireDate = (row) => {
+    const last = lastElapsedDate();
+    const end = normalizeDateForInput(row?.vigente_hasta);
+    return end && end < last ? end : last;
+  };
+
+  const openRetire = (row) => {
+    if (!canEdit || isRetired(row)) return;
+    setRetireTurno(row);
+    setRetireName(`${row.nombre} Pasado`);
+    const max = maxRetireDate(row);
+    setRetireDate(normalizeDateForInput(row.vigente_desde) > max ? "" : max);
+    setRetireError("");
+  };
+
+  const closeRetire = () => {
+    if (retireSaving) return;
+    setRetireTurno(null);
+    setRetireError("");
+  };
+
+  const submitRetire = async (e) => {
+    e.preventDefault();
+    if (!retireTurno || !canEdit || isRetired(retireTurno) || retireSaving) return;
+    const nombre = retireName.trim();
+    const min = normalizeDateForInput(retireTurno.vigente_desde);
+    if (!nombre || nombre.length > 100 || nombre === retireTurno.nombre) {
+      setRetireError("Indica un nombre diferente al actual, de hasta 100 caracteres.");
+      return;
+    }
+    if (!retireDate || (min && retireDate < min) || retireDate > maxRetireDate(retireTurno)) {
+      setRetireError("La fecha de cierre debe estar dentro de la vigencia original y haber transcurrido.");
+      return;
+    }
+    setRetireError("");
+    setRetireSaving(true);
+    try {
+      const data = await apiPost(`/admin/turnos/${retireTurno.id}/retirar`, {
+        nombre,
+        vigente_hasta: retireDate,
+      });
+      setRetireTurno(null);
+      showToast("success", data?.message || "Turno retirado correctamente.");
+      await load();
+    } catch (error) {
+      setRetireError(error?.message || "No se pudo retirar el turno.");
+    } finally {
+      setRetireSaving(false);
+    }
+  };
+
+  // Reasignación: la API devuelve todas las asignaciones del origen para la fecha.
+  // Los filtros locales no cambian los datos ni seleccionan empleados implícitamente.
+  const massRows = massPreview?.colaboradores || [];
+  const massOptions = (id, name) => [...new Map(massRows.filter(r => r[id] != null)
+    .map(r => [String(r[id]), r[name] || `ID ${r[id]}`])).entries()]
+    .sort((a,b) => a[1].localeCompare(b[1], "es"));
+  const massVisible = massRows.filter(r => {
+    const f = massFilters;
+    const search = f.buscar.trim().toLocaleLowerCase("es");
+    return (!f.empresa || String(r.empresa_id) === f.empresa) &&
+      (!f.unidad || String(r.unidad_servicio_id) === f.unidad) &&
+      (!f.tipo || r.tipo_trabajo === f.tipo) &&
+      (!f.activo || String(Number(!!r.activo)) === f.activo) &&
+      (!search || `${r.nombre || ""} ${r.usuario || ""}`.toLocaleLowerCase("es").includes(search));
+  });
+  const massEligible = massVisible.filter(r => r.seleccionable === true);
+  const massChosen = massRows.filter(r => r.seleccionable === true && massSelected.includes(r.asignacion_id));
+  const massDestinations = rows.filter(r => r.activo && !isRetired(r) && String(r.id) !== massForm.origen &&
+    (!massForm.desde || ((!r.vigente_desde || normalizeDateForInput(r.vigente_desde) <= massForm.desde) &&
+    (!r.vigente_hasta || normalizeDateForInput(r.vigente_hasta) >= massForm.desde))));
+  const massLabel = r => `${r.nombre} (ID: ${r.id}) · Desde ${formatDate(r.vigente_desde)}${r.vigente_hasta ? ` hasta ${formatDate(r.vigente_hasta)}` : ""}`;
+  const massPayload = () => ({ turno_origen_id: Number(massForm.origen), turno_destino_id: Number(massForm.destino), aplicar_desde: massForm.desde });
+  const massResetFilters = () => setMassFilters({ empresa: "", unidad: "", tipo: "", activo: "", buscar: "" });
+  const openMass = () => {
+    if (!canReassign || massLock.current) return;
+    setMassForm({ origen: "", destino: "", desde: todayLocalDate() });
+    setMassPreview(null); setMassSelected([]); massResetFilters();
+    setMassConfirm(false); setMassError(""); setMassResult(null); setMassOpen(true);
+  };
+  const closeMass = () => {
+    if (massLock.current) return;
+    setMassOpen(false); setMassConfirm(false); setMassError("");
+  };
+  const changeMass = (key, value) => {
+    if (massLock.current) return;
+    setMassForm(prev => ({ ...prev, [key]: value, ...(key === "origen" || key === "desde" ? { destino: "" } : {}) }));
+    setMassPreview(null); setMassSelected([]); setMassConfirm(false); setMassError(""); setMassResult(null); massResetFilters();
+  };
+  const previewMass = async () => {
+    if (!canReassign || massLock.current) return;
+    if (!massForm.origen || !massForm.destino || !massForm.desde || massForm.desde < todayLocalDate() || !massDestinations.some(r => String(r.id) === massForm.destino)) {
+      setMassError("Selecciona origen, destino vigente y una fecha actual o futura."); return;
+    }
+    massLock.current = true; setMassBusy(true); setMassError(""); setMassPreview(null); setMassSelected([]); setMassConfirm(false); setMassResult(null); massResetFilters();
+    try {
+      const data = await apiPost("/admin/turnos/reasignacion/previsualizar", massPayload());
+      if (!Array.isArray(data?.colaboradores)) throw new Error("La API no devolvió la lista de colaboradores.");
+      setMassPreview(data);
+    } catch (e) { setMassError(e?.message || "No se pudo consultar la reasignación."); }
+    finally { massLock.current = false; setMassBusy(false); }
+  };
+  const applyMass = async () => {
+    if (!canReassign || !massConfirm || !massPreview || !massChosen.length || massLock.current) return;
+    if (massChosen.length > 2000) { setMassError("Selecciona como máximo 2,000 asignaciones por operación."); return; }
+    massLock.current = true; setMassBusy(true); setMassError("");
+    try {
+      const data = await apiPost("/admin/turnos/reasignacion/aplicar", {
+        ...massPayload(), seleccion: massChosen.map(r => ({ asignacion_id: r.asignacion_id, version: r.version }))
+      });
+      setMassResult(data); setMassPreview(null); setMassSelected([]); setMassConfirm(false);
+      showToast("success", data?.message || "Reasignación realizada correctamente.");
+      await load();
+    } catch (e) {
+      setMassError(e?.message || "No se pudo aplicar la reasignación. Consulta nuevamente antes de reintentar.");
+      setMassConfirm(false); setMassPreview(null); setMassSelected([]);
+    } finally { massLock.current = false; setMassBusy(false); }
+  };
 
   const formatTime = (
     value
@@ -984,6 +1268,8 @@ export default function AdminControlAcceso() {
     field
   ) => {
     const labels = {
+      horario_semanal: "Horario semanal",
+      nombre_historico: "Nombre histórico",
       nombre:
         "Nombre",
   
@@ -1115,6 +1401,9 @@ export default function AdminControlAcceso() {
         : "No";
     }
   
+    if (field === "horario_semanal") {
+      return typeof value === "string" ? value : JSON.stringify(value);
+    }
     if (
       typeof value ===
       "boolean"
@@ -1158,6 +1447,124 @@ export default function AdminControlAcceso() {
       background: "#eff6ff",
       border: "#93c5fd",
     };
+  };
+
+  // El histórico puede contener JSON (creaciones nuevas), o registros
+  // anteriores sin horarios. Nunca mostramos JSON crudo al administrador.
+  const parseHistoryWeek = (value) => {
+    try {
+      const parsed = typeof value === "string" ? JSON.parse(value) : value;
+      return Array.isArray(parsed) ? parsed : null;
+    } catch { return null; }
+  };
+
+  const historyDayName = (num) => DAYS[Number(num) - 1]?.[1] || `Día ${num}`;
+  const normalizedHistoryWeek = (days) => Array.isArray(days)
+    ? [...days].sort((a, b) => Number(a.dia_semana) - Number(b.dia_semana))
+    : [];
+  const historyDayFields = [
+    ["laborable", "Día laborable"], ["hora_inicio", "Entrada"],
+    ["hora_fin", "Salida"], ["horas_jornada", "Jornada"],
+    ["minutos_comida", "Comida"], ["comida_cuenta_jornada", "Comida cuenta"],
+  ];
+  const displayHistoryDay = (day, field) => {
+    if (!day) return "—";
+    if (field === "laborable") return day.laborable ? "Sí" : "No";
+    if (!day.laborable) return "—";
+    if (field === "hora_inicio" || field === "hora_fin") return day[field] ? String(day[field]).slice(0, 5) : "—";
+    if (field === "horas_jornada") return day[field] == null ? "—" : `${Number(day[field]).toLocaleString("es-MX", { maximumFractionDigits: 2 })} h`;
+    if (field === "minutos_comida") return `${day[field] ?? 0} min`;
+    if (field === "comida_cuenta_jornada") return day.minutos_comida > 0 ? (day[field] ? "Sí" : "No") : "No aplica";
+    return String(day[field] ?? "—");
+  };
+  const changedHistoryDayFields = (a, b) => historyDayFields.filter(([key]) => {
+    const av = displayHistoryDay(a, key);
+    const bv = displayHistoryDay(b, key);
+    return av !== bv;
+  });
+  const historyVersionDate = (value) => {
+    const text = typeof value === "string" ? value : value?.after;
+    const match = String(text ?? "").match(/\d{4}-\d{2}-\d{2}/);
+    return match?.[0] || null;
+  };
+  const getHistoryWeeklyChange = (value) => {
+    const fecha = historyVersionDate(value);
+    if (!fecha) return { fecha: null, before: null, after: null };
+    const pos = historyWeeklyVersions.findIndex((v) => String(v.vigente_desde).slice(0,10) === fecha);
+    if (pos < 0) return { fecha, before: null, after: null };
+    return {
+      fecha,
+      before: pos > 0 ? historyWeeklyVersions[pos - 1].horarios : null,
+      after: historyWeeklyVersions[pos].horarios,
+    };
+  };
+
+  const HistoryWeekTable = ({ week }) => (
+    <div style={{ overflowX: "auto", border: "1px solid #e2e8f0", borderRadius: 12 }}>
+      <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 590, fontSize: 12 }}>
+        <thead><tr style={{ background: "#f1f5f9" }}>
+          {["Día", "Horario", "Jornada", "Comida", "Condición"].map(col =>
+            <th key={col} style={{ padding: "10px 9px", textAlign: "left", color: "#475569", fontWeight: 800 }}>{col}</th>
+          )}
+        </tr></thead>
+        <tbody>{normalizedHistoryWeek(week).map(day => (
+          <tr key={day.dia_semana} style={{ borderTop: "1px solid #e2e8f0", background: day.laborable ? "#fff" : "#f8fafc" }}>
+            <td style={{ padding: "10px 9px", fontWeight: 800 }}>{historyDayName(day.dia_semana)}</td>
+            <td style={{ padding: "10px 9px" }}>{day.laborable ? `${displayHistoryDay(day, "hora_inicio")} – ${displayHistoryDay(day, "hora_fin")}` : "—"}</td>
+            <td style={{ padding: "10px 9px" }}>{displayHistoryDay(day, "horas_jornada")}</td>
+            <td style={{ padding: "10px 9px" }}>{displayHistoryDay(day, "minutos_comida")}</td>
+            <td style={{ padding: "10px 9px", color: day.laborable ? "#166534" : "#64748b" }}>
+              {day.laborable ? (day.minutos_comida > 0 ? (day.comida_cuenta_jornada ? "Comida incluida" : "Comida descontada") : "Sin comida") : "Descanso"}
+            </td>
+          </tr>
+        ))}</tbody>
+      </table>
+    </div>
+  );
+
+  const HistoryWeekChange = ({ value }) => {
+    const version = getHistoryWeeklyChange(value);
+    const before = normalizedHistoryWeek(version.before);
+    const after = normalizedHistoryWeek(version.after);
+    const differences = before.length === 7 && after.length === 7
+      ? after.map(day => ({ day, before: before.find(p => Number(p.dia_semana) === Number(day.dia_semana)) }))
+          .map(pair => ({ ...pair, changes: changedHistoryDayFields(pair.before, pair.day) }))
+          .filter(pair => pair.changes.length)
+      : [];
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        {version.fecha && <div style={{ fontSize: 12, color: "#1d4ed8", fontWeight: 800 }}>Se aplica desde el {formatDate(version.fecha)}</div>}
+        {differences.length > 0 ? differences.map(({ day, before: oldDay, changes }) => (
+          <div key={day.dia_semana} style={{ border: "1px solid #dbeafe", borderRadius: 12, overflow: "hidden" }}>
+            <div style={{ padding: "10px 12px", background: "#eff6ff", color: "#1e40af", fontWeight: 800 }}>{historyDayName(day.dia_semana)}</div>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 390, fontSize: 12 }}>
+                <thead><tr style={{ background: "#f8fafc", color: "#64748b" }}>
+                  {["Campo", "Antes", "Después"].map(c => <th key={c} style={{ textAlign: "left", padding: 9 }}>{c}</th>)}
+                </tr></thead>
+                <tbody>{changes.map(([key, label]) => (
+                  <tr key={key} style={{ borderTop: "1px solid #e2e8f0" }}>
+                    <td style={{ padding: 9, fontWeight: 700 }}>{label}</td>
+                    <td style={{ padding: 9, color: "#64748b" }}>{displayHistoryDay(oldDay, key)}</td>
+                    <td style={{ padding: 9, color: "#166534", fontWeight: 800 }}>{displayHistoryDay(day, key)}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          </div>
+        )) : (
+          <div style={{ color: "#64748b", fontSize: 12 }}>
+            {version.after ? "La versión se registró; no se detectaron diferencias con la versión semanal anterior disponible." : "La nueva versión quedó registrada. No hay suficiente detalle histórico disponible para comparar sus valores."}
+          </div>
+        )}
+        {version.after && (
+          <details style={{ border: "1px solid #e2e8f0", borderRadius: 10, padding: 12 }}>
+            <summary style={{ cursor: "pointer", fontWeight: 800, color: "#334155", fontSize: 12 }}>Ver configuración completa de esta versión</summary>
+            <div style={{ marginTop: 10 }}><HistoryWeekTable week={version.after} /></div>
+          </details>
+        )}
+      </div>
+    );
   };
 
   const getDays = (
@@ -1346,6 +1753,12 @@ export default function AdminControlAcceso() {
       border = "#e2e8f0";
       background = "#f8fafc";
       color = "#0f172a";
+    }
+
+    if (tone === "retired") {
+      border = "#fdba74";
+      background = "#fff7ed";
+      color = "#9a3412";
     }
 
     if (tone === "info") {
@@ -1569,7 +1982,7 @@ export default function AdminControlAcceso() {
 
     modal: {
       width: "100%",
-      maxWidth: 900,
+      maxWidth: 1000,
       maxHeight: "90vh",
       overflowY: "auto",
       background: "#fff",
@@ -1817,6 +2230,11 @@ export default function AdminControlAcceso() {
             </div>
           </div>
 
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          {canReassign && <Btn type="button" onClick={openMass} disabled={loading}
+            style={{ borderColor: "#86efac", background: "#ecfdf5", color: "#166534" }}>
+            <i className="fa-solid fa-users" /> Reasignar turnos
+          </Btn>}
           {canCreate ? (
             <Btn
               variant="primary"
@@ -1828,6 +2246,7 @@ export default function AdminControlAcceso() {
               Nuevo turno
             </Btn>
           ) : null}
+          </div>
         </div>
 
         <div
@@ -1993,25 +2412,25 @@ export default function AdminControlAcceso() {
                     <th
                       style={S.th}
                     >
-                      Horario
+                      Horario base
                     </th>
 
                     <th
                       style={S.th}
                     >
-                      Jornada
+                      Jornada base
                     </th>
 
                     <th
                       style={S.th}
                     >
-                      Comida
+                      Comida base
                     </th>
 
                     <th
                       style={S.th}
                     >
-                      Días
+                      Días base
                     </th>
 
                     <th
@@ -2041,7 +2460,7 @@ export default function AdminControlAcceso() {
                       <th
                         style={{
                           ...S.th,
-                          width: 130,
+                          width: 175,
                         }}
                       >
                         Acciones
@@ -2222,14 +2641,8 @@ export default function AdminControlAcceso() {
                                 S.td
                               }
                             >
-                              <Badge
-                                active={
-                                  !!row.activo
-                                }
-                              >
-                                {row.activo
-                                  ? "Activo"
-                                  : "Inactivo"}
+                              <Badge active={!!row.activo} tone={isRetired(row) ? "retired" : null}>
+                                {isRetired(row) ? "Retirado" : row.activo ? "Activo" : "Inactivo"}
                               </Badge>
                             </td>
 
@@ -2276,7 +2689,7 @@ export default function AdminControlAcceso() {
                                       "center",
                                   }}
                                 >
-                                  {canEdit ? (
+                                  {canEdit && !isRetired(row) ? (
                                     <IconBtn
                                       onClick={() =>
                                         openEdit(
@@ -2290,7 +2703,22 @@ export default function AdminControlAcceso() {
                                     </IconBtn>
                                   ) : null}
 
-                                  {canDelete ? (
+                                  {canEdit && !isRetired(row) ? (
+                                    <IconBtn
+                                      type="button"
+                                      title="Retirar turno"
+                                      onClick={() => openRetire(row)}
+                                      style={{ borderColor: "#fdba74", background: "#fff7ed", color: "#c2410c" }}
+                                    >
+                                      <i className="fa-solid fa-box-archive" />
+                                    </IconBtn>
+                                  ) : null}
+                                  {isRetired(row) ? (
+                                    <span title="Configuración histórica protegida" style={{ color: "#64748b", fontSize: 12 }}>
+                                      <i className="fa-solid fa-lock" /> Protegido
+                                    </span>
+                                  ) : null}
+                                  {canDelete && !isRetired(row) ? (
                                     <IconBtn
                                       disabled={
                                         deletingId ===
@@ -2562,361 +2990,44 @@ export default function AdminControlAcceso() {
                   </div>
                 </div>
 
-                <div
-                  style={
-                    S.sectionTitle
-                  }
-                >
-                  Horario y
-                  jornada
-                </div>
-
-                <div
-                  style={
-                    S.formGrid
-                  }
-                  className="turnos-form-grid"
-                >
-                  <div
-                    style={
-                      S.fieldWrap
-                    }
-                  >
-                    <div
-                      style={
-                        S.label
-                      }
-                    >
-                      Hora inicio
-                    </div>
-
-                    <input
-                      type="time"
-                      value={
-                        form.hora_inicio
-                      }
-                      onChange={(
-                        e
-                      ) =>
-                        setField(
-                          "hora_inicio",
-                          e.target
-                            .value
-                        )
-                      }
-                      style={
-                        S.inputFull
-                      }
-                    />
-
-                    {fieldErrors.hora_inicio ? (
-                      <div
-                        style={
-                          S.errorText
-                        }
-                      >
-                        {
-                          fieldErrors.hora_inicio
-                        }
-                      </div>
-                    ) : null}
+                <div style={S.sectionTitle}>Jornadas por día</div>
+                <p style={{ fontSize: 12, color: "#64748b", margin: 0 }}>
+                  {formMode === "create"
+                    ? "Configura cada jornada. Su primera vigencia será la misma fecha Vigente desde del turno."
+                    : "Modifica los días que necesites. Los cambios de jornadas se aplicarán desde la fecha indicada y no reemplazarán las versiones anteriores."}
+                </p>
+                {weeklyLoading ? <p>Cargando horarios…</p> : (
+                  <div style={{ overflowX: "auto" }}>
+                    <table style={{ width: "100%", minWidth: 790, tableLayout: "fixed", borderCollapse: "collapse" }}>
+                      <colgroup>{[100, 86, 145, 145, 94, 105, 115].map((width, index) => <col key={index} style={{ width }} />)}</colgroup>
+                      <thead><tr>
+                        {["Día", "Laborable", "Inicio", "Final", "Jornada (h)", "Comida (min)", "Comida cuenta"].map((h) =>
+                          <th key={h} style={{ padding: "9px 4px", fontSize: 12, textAlign: "center", borderBottom: "1px solid #cbd5e1" }}>{h}</th>
+                        )}
+                      </tr></thead>
+                      <tbody>{weeklyRows.map((dia, i) => (
+                        <tr key={dia.dia_semana} style={{ opacity: dia.laborable ? 1 : 0.7 }}>
+                          <td style={{ padding: "8px 4px", fontWeight: 800, textAlign: "left" }}>{DAYS[i]?.[1]}</td>
+                          <td style={{ padding: "6px 4px", textAlign: "center", verticalAlign: "middle" }}><input type="checkbox" checked={dia.laborable} onChange={(e) => cambiarHorarioDia(i, "laborable", e.target.checked)} /></td>
+                          <td style={{ padding: "6px 4px", textAlign: "center", verticalAlign: "middle" }}><input type="time" value={dia.laborable ? dia.hora_inicio : ""} disabled={!dia.laborable} onChange={(e) => cambiarHorarioDia(i, "hora_inicio", e.target.value)} style={{ width: "100%", maxWidth: 140, minWidth: 0, boxSizing: "border-box", textAlign: "center", fontVariantNumeric: "tabular-nums" }} /></td>
+                          <td style={{ padding: "6px 4px", textAlign: "center", verticalAlign: "middle" }}><input type="time" value={dia.laborable ? dia.hora_fin : ""} disabled={!dia.laborable} onChange={(e) => cambiarHorarioDia(i, "hora_fin", e.target.value)} style={{ width: "100%", maxWidth: 140, minWidth: 0, boxSizing: "border-box", textAlign: "center", fontVariantNumeric: "tabular-nums" }} /></td>
+                          <td style={{ padding: "6px 4px", textAlign: "center", verticalAlign: "middle" }}><input type="number" min="0.25" max="24" step="0.25" value={dia.laborable ? dia.horas_jornada : ""} disabled={!dia.laborable} onChange={(e) => cambiarHorarioDia(i, "horas_jornada", e.target.value)} style={{ width: 68, textAlign: "center", boxSizing: "border-box" }} /></td>
+                          <td style={{ padding: "6px 4px", textAlign: "center", verticalAlign: "middle" }}><input type="number" min="0" max="600" step="1" value={dia.laborable ? dia.minutos_comida : ""} disabled={!dia.laborable} onChange={(e) => cambiarHorarioDia(i, "minutos_comida", e.target.value)} style={{ width: 70, textAlign: "center", boxSizing: "border-box" }} /></td>
+                          <td style={{ padding: "6px 4px", textAlign: "center", verticalAlign: "middle" }}><input type="checkbox" checked={dia.laborable && Number(dia.minutos_comida) > 0 && dia.comida_cuenta_jornada} disabled={!dia.laborable || Number(dia.minutos_comida) === 0} onChange={(e) => cambiarHorarioDia(i, "comida_cuenta_jornada", e.target.checked)} /></td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
                   </div>
-
-                  <div
-                    style={
-                      S.fieldWrap
-                    }
-                  >
-                    <div
-                      style={
-                        S.label
-                      }
-                    >
-                      Hora final
-                    </div>
-
-                    <input
-                      type="time"
-                      value={
-                        form.hora_fin
-                      }
-                      onChange={(
-                        e
-                      ) =>
-                        setField(
-                          "hora_fin",
-                          e.target
-                            .value
-                        )
-                      }
-                      style={
-                        S.inputFull
-                      }
-                    />
-
-                    {fieldErrors.hora_fin ? (
-                      <div
-                        style={
-                          S.errorText
-                        }
-                      >
-                        {
-                          fieldErrors.hora_fin
-                        }
-                      </div>
-                    ) : null}
-                  </div>
-
-                  <div
-                    style={
-                      S.fieldWrap
-                    }
-                  >
-                    <div
-                      style={
-                        S.label
-                      }
-                    >
-                      Horas de
-                      jornada
-                    </div>
-
-                    <input
-                      type="number"
-                      min="0.25"
-                      max="24"
-                      step="0.25"
-                      value={
-                        form.horas_jornada
-                      }
-                      onChange={(
-                        e
-                      ) =>
-                        setField(
-                          "horas_jornada",
-                          e.target
-                            .value
-                        )
-                      }
-                      style={
-                        S.inputFull
-                      }
-                    />
-
-                    <div
-                      style={
-                        S.helper
-                      }
-                    >
-                      Ej. 8, 7.5,
-                      7
-                    </div>
-
-                    {fieldErrors.horas_jornada ? (
-                      <div
-                        style={
-                          S.errorText
-                        }
-                      >
-                        {
-                          fieldErrors.horas_jornada
-                        }
-                      </div>
-                    ) : null}
-                  </div>
-
-                  <div
-                    style={
-                      S.fieldWrap
-                    }
-                  >
-                    <div
-                      style={
-                        S.label
-                      }
-                    >
-                      Minutos de
-                      comida
-                    </div>
-
-                    <input
-                      type="number"
-                      min="0"
-                      max="600"
-                      step="1"
-                      value={
-                        form.minutos_comida
-                      }
-                      onChange={(
-                        e
-                      ) =>
-                        setField(
-                          "minutos_comida",
-                          e.target
-                            .value
-                        )
-                      }
-                      style={
-                        S.inputFull
-                      }
-                    />
-
-                    {fieldErrors.minutos_comida ? (
-                      <div
-                        style={
-                          S.errorText
-                        }
-                      >
-                        {
-                          fieldErrors.minutos_comida
-                        }
-                      </div>
-                    ) : null}
-                  </div>
-
-                  <div
-                    style={{
-                      ...S.fieldWrap,
-                      gridColumn:
-                        "1 / -1",
-                    }}
-                  >
-                    <div
-                      style={
-                        S.label
-                      }
-                    >
-                      Tiempo de
-                      comida
-                    </div>
-
-                    <div
-                      style={
-                        S.toggleWrap
-                      }
-                    >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setField(
-                            "comida_cuenta_jornada",
-                            !form.comida_cuenta_jornada
-                          )
-                        }
-                        aria-pressed={
-                          form.comida_cuenta_jornada
-                        }
-                        style={{
-                          ...S.toggleButton,
-                          background:
-                            form.comida_cuenta_jornada
-                              ? "#22c55e"
-                              : "#cbd5e1",
-                        }}
-                      >
-                        <span
-                          style={{
-                            ...S.toggleThumb,
-                            left:
-                              form.comida_cuenta_jornada
-                                ? 30
-                                : 4,
-                          }}
-                        />
-                      </button>
-
-                      <span
-                        style={{
-                          fontSize: 14,
-                          fontWeight: 800,
-                          color:
-                            form.comida_cuenta_jornada
-                              ? "#166534"
-                              : "#64748b",
-                        }}
-                      >
-                        {form.comida_cuenta_jornada
-                          ? "Cuenta dentro de la jornada"
-                          : "Se descuenta de la jornada"}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div
-                  style={
-                    S.sectionTitle
-                  }
-                >
-                  Días
-                  laborables
-                </div>
-
-                <div
-                  style={
-                    S.daysGrid
-                  }
-                  className="turnos-days-grid"
-                >
-                  {DAYS.map(
-                    ([
-                      key,
-                      label,
-                    ]) => {
-                      const selected =
-                        !!form[
-                          key
-                        ];
-
-                      return (
-                        <button
-                          key={
-                            key
-                          }
-                          type="button"
-                          onClick={() =>
-                            setField(
-                              key,
-                              !selected
-                            )
-                          }
-                          style={{
-                            ...S.dayButton,
-                            border:
-                              selected
-                                ? "1px solid #86efac"
-                                : "1px solid #cbd5e1",
-                            background:
-                              selected
-                                ? "#ecfdf5"
-                                : "#fff",
-                            color:
-                              selected
-                                ? "#166534"
-                                : "#64748b",
-                          }}
-                        >
-                          {selected
-                            ? "✓ "
-                            : ""}
-                          {label}
-                        </button>
-                      );
-                    }
-                  )}
-                </div>
-
-                {fieldErrors.dias ? (
-                  <div
-                    style={
-                      S.errorText
-                    }
-                  >
-                    {
-                      fieldErrors.dias
-                    }
+                )}
+                {formMode === "edit" && weeklyChanged ? (
+                  <div style={S.fieldWrap}>
+                    <div style={S.label}>Aplicar nueva jornada desde</div>
+                    <input type="date" min={todayLocalDate()} value={weeklyDate} onChange={(e) => setWeeklyDate(e.target.value)} style={{ ...S.inputFull, maxWidth: 230 }} />
+                    <div style={S.helper}>Desde hoy o una fecha futura. No se modifican versiones históricas.</div>
+                    {weeklyLastDate ? <div style={S.helper}>Última versión programada: {formatDate(weeklyLastDate)}. La nueva fecha debe ser posterior.</div> : null}
                   </div>
                 ) : null}
+                {weeklyError ? <div style={S.errorText}>{weeklyError}</div> : null}
 
                 <div
                   style={
@@ -2947,6 +3058,8 @@ export default function AdminControlAcceso() {
 
                     <input
                       type="date"
+                      readOnly={formMode === "edit"}
+                      title={formMode === "edit" ? "La fecha inicial no se puede cambiar al editar un turno existente." : undefined}
                       value={
                         form.vigente_desde
                       }
@@ -3152,398 +3265,219 @@ export default function AdminControlAcceso() {
         </div>
       ) : null}
 
+      {massOpen && (
+        <div style={S.modalOverlay}>
+          <div role="dialog" aria-modal="true" aria-labelledby="mass-title" className="turnos-modal-full" style={{ ...S.modal, maxWidth: 1200 }}>
+            <div style={S.modalHeader}>
+              <h3 id="mass-title" style={S.modalTitle}><i className="fa-solid fa-users" style={{ color: "#166534", marginRight: 10 }} />Reasignación masiva de turnos</h3>
+              <button type="button" style={S.xBtn} onClick={closeMass} disabled={massBusy} aria-label="Cerrar">✕</button>
+            </div>
+            <div style={S.modalBody}>
+              <div style={{ color: "#475569", fontSize: 13 }}>Selecciona un turno de origen, un destino y la fecha de aplicación. Solo se modificarán las asignaciones que marques.</div>
+              <div className="turnos-form-grid" style={S.formGrid}>
+                <label style={S.fieldWrap}><span style={S.label}>Turno de origen</span>
+                  <select style={S.inputFull} value={massForm.origen} disabled={massBusy || massConfirm} onChange={e => changeMass("origen", e.target.value)}>
+                    <option value="">Seleccionar turno</option>{rows.filter(r => !isRetired(r)).map(r => <option key={r.id} value={r.id}>{massLabel(r)}</option>)}
+                  </select></label>
+                <label style={S.fieldWrap}><span style={S.label}>Aplicar cambio desde (CDMX)</span>
+                  <input type="date" min={todayLocalDate()} style={S.inputFull} value={massForm.desde} disabled={massBusy || massConfirm} onChange={e => changeMass("desde", e.target.value)} />
+                </label>
+                <label style={{ ...S.fieldWrap, gridColumn: "1 / -1" }}><span style={S.label}>Turno de destino</span>
+                  <select style={S.inputFull} value={massForm.destino} disabled={massBusy || massConfirm} onChange={e => changeMass("destino", e.target.value)}>
+                    <option value="">Seleccionar turno vigente en la fecha indicada</option>{massDestinations.map(r => <option key={r.id} value={r.id}>{massLabel(r)}</option>)}
+                  </select></label>
+              </div>
+              <div><Btn type="button" variant="primary" disabled={massBusy || massConfirm || !massForm.origen || !massForm.destino || !massForm.desde} onClick={previewMass}><i className="fa-solid fa-magnifying-glass" />{massBusy && !massConfirm ? "Consultando..." : "Consultar colaboradores"}</Btn></div>
+              {massResult && <div role="status" style={{ padding: 14, border: "1px solid #86efac", borderRadius: 12, background: "#ecfdf5", color: "#166534" }}><strong>{massResult.message}</strong><div>Asignaciones realizadas: {massResult.total}</div>Consulta nuevamente para realizar otro cambio.</div>}
+              {massPreview && !massConfirm && <>
+                <div style={S.sectionTitle}>Seleccionar colaboradores</div>
+                <div className="turnos-form-grid" style={S.formGrid}>
+                  <label style={S.fieldWrap}><span style={S.label}>Empresa laboral</span><select style={S.inputFull} value={massFilters.empresa} onChange={e => setMassFilters(p => ({ ...p, empresa: e.target.value }))}><option value="">Todas</option>{massOptions("empresa_id", "empresa").map(([id,n]) => <option key={id} value={id}>{n}</option>)}</select></label>
+                  <label style={S.fieldWrap}><span style={S.label}>Unidad laboral</span><select style={S.inputFull} value={massFilters.unidad} onChange={e => setMassFilters(p => ({ ...p, unidad: e.target.value }))}><option value="">Todas</option>{massOptions("unidad_servicio_id", "unidad_servicio").map(([id,n]) => <option key={id} value={id}>{n}</option>)}</select></label>
+                  <label style={S.fieldWrap}><span style={S.label}>Tipo de trabajo</span><select style={S.inputFull} value={massFilters.tipo} onChange={e => setMassFilters(p => ({ ...p, tipo: e.target.value }))}><option value="">Todos</option><option value="fijo">Fijo</option><option value="mixto_salidas">Mixto / Salidas</option></select></label>
+                  <label style={S.fieldWrap}><span style={S.label}>Estado del usuario</span><select style={S.inputFull} value={massFilters.activo} onChange={e => setMassFilters(p => ({ ...p, activo: e.target.value }))}><option value="">Todos</option><option value="1">Activo</option><option value="0">Inactivo</option></select></label>
+                  <label style={{ ...S.fieldWrap, gridColumn: "1 / -1" }}><span style={S.label}>Buscar por nombre o usuario</span><input style={S.inputFull} value={massFilters.buscar} onChange={e => setMassFilters(p => ({ ...p, buscar: e.target.value }))} /></label>
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <Btn type="button" disabled={!massEligible.length} onClick={() => setMassSelected(p => [...new Set([...p, ...massEligible.map(r => r.asignacion_id)])])}>Seleccionar filtrados ({massEligible.length})</Btn>
+                  <Btn type="button" disabled={!massSelected.length} onClick={() => setMassSelected([])}>Deseleccionar todos</Btn>
+                  <Btn type="button" onClick={massResetFilters}>Limpiar filtros</Btn>
+                </div>
+                <div style={{ fontSize: 13, color: "#334155" }}>Encontrados: <b>{massRows.length}</b> · Filtrados: <b>{massVisible.length}</b> · Con conflictos: <b>{massRows.length - massRows.filter(r => r.seleccionable === true).length}</b> · Seleccionados: <b>{massChosen.length}</b> (fuera del filtro: {massChosen.filter(r => !massVisible.includes(r)).length})</div>
+                <div style={S.helper}>Los seleccionados se conservan al cambiar filtros. Revisa la lista completa antes de aplicar.</div>
+                <div style={{ ...S.tableWrap, maxHeight: 420, overflowY: "auto" }}>
+                  <table style={{ ...S.table, minWidth: 900 }}><thead><tr>{["Seleccionar", "Colaborador", "Empresa", "Unidad", "Tipo / Kiosco", "Vigencia", "Estado / validación"].map(h => <th key={h} style={{ ...S.th, position: "sticky", top: 0, zIndex: 1 }}>{h}</th>)}</tr></thead>
+                  <tbody>{massVisible.map(r => <tr key={r.asignacion_id} style={{ background: r.seleccionable ? "#fff" : "#fff7ed" }}>
+                    <td style={S.td}><input type="checkbox" aria-label={`Seleccionar ${r.nombre}`} checked={massSelected.includes(r.asignacion_id)} disabled={r.seleccionable !== true} onChange={e => { const checked = e.target.checked; setMassSelected(p => checked ? [...new Set([...p, r.asignacion_id])] : p.filter(id => id !== r.asignacion_id)); }} /></td>
+                    <td style={S.td}><b>{r.nombre}</b><div style={S.helper}>{r.usuario}</div></td><td style={S.td}>{r.empresa || "—"}</td><td style={S.td}>{r.unidad_servicio || "—"}</td>
+                    <td style={S.td}>{r.tipo_trabajo === "fijo" ? "Fijo" : r.tipo_trabajo === "mixto_salidas" ? "Mixto / Salidas" : r.tipo_trabajo}<div style={S.helper}>Kiosco: {r.kiosco_habilitado ? "Sí" : "No"}</div></td>
+                    <td style={S.td}>{formatDate(r.fecha_inicio)}<div style={S.helper}>Hasta: {r.fecha_fin ? formatDate(r.fecha_fin) : "Sin fecha final"}</div></td>
+                    <td style={S.td}><div>{r.activo ? "Activo" : "Inactivo"}</div>{r.seleccionable ? <span style={{ color: "#166534" }}>Disponible</span> : (r.conflictos || []).map((c,i) => <div key={i} style={{ color: "#9a3412", fontSize: 12 }}>{c}</div>)}</td>
+                  </tr>)}{!massVisible.length && <tr><td colSpan={7} style={S.td}>No hay colaboradores con estos filtros.</td></tr>}</tbody></table>
+                </div>
+              </>}
+              {massConfirm && massPreview && <div style={{ border: "1px solid #fdba74", background: "#fff7ed", borderRadius: 12, padding: 16 }}>
+                <h4 style={{ margin: "0 0 10px", color: "#9a3412" }}>Confirmar reasignación de {massChosen.length} colaboradores</h4>
+                <div>Origen: <b>{massPreview.origen?.nombre} (ID: {massForm.origen})</b></div>
+                <div>Destino: <b>{massPreview.destino?.nombre} (ID: {massForm.destino})</b></div>
+                <div>Cierre anterior: <b>{formatDate(massPreview.fecha_corte)}</b> · Inicio nuevo: <b>{formatDate(massForm.desde)}</b></div>
+                <p style={{ fontSize: 13 }}>Se conserva la empresa, unidad, tipo de trabajo, kiosco y fecha final original. Los demás colaboradores no se modificarán.</p>
+                <div style={{ maxHeight: 220, overflowY: "auto", background: "#fff", padding: 10, borderRadius: 8 }}>{massChosen.map(r => <div key={r.asignacion_id} style={{ padding: 5, borderBottom: "1px solid #f1f5f9", fontSize: 13 }}>{r.nombre} · {r.usuario} · {r.empresa}</div>)}</div>
+              </div>}
+              {massError && <div role="alert" style={{ ...S.errorText, padding: 12, border: "1px solid #fecaca", borderRadius: 10, background: "#fef2f2" }}>{massError}</div>}
+            </div>
+            <div style={S.modalFooter}>
+              <Btn type="button" onClick={closeMass} disabled={massBusy}>Cerrar</Btn>
+              {massConfirm ? <><Btn type="button" disabled={massBusy} onClick={() => setMassConfirm(false)}>Volver a selección</Btn><Btn type="button" disabled={massBusy || !massChosen.length} onClick={applyMass} style={{ borderColor: "#86efac", background: "#ecfdf5", color: "#166534" }}>{massBusy ? "Aplicando..." : "Confirmar y reasignar"}</Btn></> : <Btn type="button" variant="primary" disabled={massBusy || !massChosen.length || massChosen.length > 2000} onClick={() => setMassConfirm(true)}>Revisar selección ({massChosen.length})</Btn>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {retireTurno ? (
+        <div style={S.modalOverlay} onClick={closeRetire}>
+          <div role="dialog" aria-modal="true" aria-labelledby="retire-turno-title"
+            style={{ ...S.modal, maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+            <div style={S.modalHeader}>
+              <h3 id="retire-turno-title" style={S.modalTitle}>
+                <i className="fa-solid fa-box-archive" style={{ color: "#c2410c", marginRight: 10 }} />
+                Retirar turno
+              </h3>
+              <button type="button" style={S.xBtn} disabled={retireSaving} onClick={closeRetire} aria-label="Cerrar">✕</button>
+            </div>
+            <form onSubmit={submitRetire}>
+              <div style={S.modalBody}>
+                <div>
+                  <div style={S.label}>Turno actual</div>
+                  <strong>{retireTurno.nombre} (ID: {retireTurno.id})</strong>
+                  <div style={S.helper}>Vigencia: {formatDate(retireTurno.vigente_desde)} hasta {formatDate(retireTurno.vigente_hasta)}</div>
+                </div>
+                <div style={S.fieldWrap}>
+                  <label htmlFor="retire-turno-name" style={S.label}>Nuevo nombre del turno retirado</label>
+                  <input id="retire-turno-name" style={S.inputFull} value={retireName} maxLength={100} required disabled={retireSaving}
+                    onChange={(e) => { setRetireName(e.target.value); setRetireError(""); }} />
+                </div>
+                <div style={S.fieldWrap}>
+                  <label htmlFor="retire-turno-date" style={S.label}>Último día de vigencia</label>
+                  <input id="retire-turno-date" type="date" style={S.inputFull} value={retireDate} required
+                    min={normalizeDateForInput(retireTurno.vigente_desde) || undefined} max={maxRetireDate(retireTurno)} disabled={retireSaving}
+                    onChange={(e) => { setRetireDate(e.target.value); setRetireError(""); }} />
+                  <div style={S.helper}>La fecha debe haber transcurrido y estar dentro de la vigencia original.</div>
+                </div>
+                <div style={{ padding: 13, border: "1px solid #fdba74", background: "#fff7ed", borderRadius: 12, color: "#9a3412", fontSize: 13, lineHeight: 1.5 }}>
+                  <strong>Retiro definitivo</strong>
+                  <div>El turno quedará inactivo y protegido contra modificaciones. Los registros históricos conservarán su nombre y configuración originales. Primero deben finalizarse o reasignarse las asignaciones posteriores al cierre.</div>
+                </div>
+                {normalizeDateForInput(retireTurno.vigente_desde) > maxRetireDate(retireTurno) && (
+                  <div role="alert" style={S.errorText}>Este turno aún no tiene un día de vigencia transcurrido que permita retirarlo.</div>
+                )}
+                {retireError && <div role="alert" style={{ ...S.errorText, padding: 12, border: "1px solid #fecaca", borderRadius: 10, background: "#fef2f2" }}>{retireError}</div>}
+              </div>
+              <div style={S.modalFooter}>
+                <Btn type="button" onClick={closeRetire} disabled={retireSaving}>Cancelar</Btn>
+                <Btn type="submit" disabled={retireSaving || !retireDate || normalizeDateForInput(retireTurno.vigente_desde) > maxRetireDate(retireTurno)}
+                  style={{ borderColor: "#fdba74", background: "#fff7ed", color: "#9a3412" }}>
+                  {retireSaving ? "Retirando..." : "Retirar turno"}
+                </Btn>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
       {openHistoryModal ? (
-        <div
-          style={S.modalOverlay}
-          onClick={
-            closeHistoryModal
-          }
-        >
-          <div
-            style={{
-              ...S.modal,
-              maxWidth: 850,
-            }}
-            className="turnos-modal-full"
-            onClick={(e) =>
-              e.stopPropagation()
-            }
-          >
-            <div
-              style={S.modalHeader}
-            >
-              <div>
-                <h3
-                  style={
-                    S.modalTitle
-                  }
-                >
-                  Historial del turno
-                </h3>
-      
-                <div
-                  style={{
-                    marginTop: 4,
-                    fontSize: 13,
-                    color: "#64748b",
-                    fontWeight: 700,
-                  }}
-                >
-                  {historyTurno?.nombre ||
-                    "—"}
+        <div style={S.modalOverlay} onClick={closeHistoryModal}>
+          <div className="turnos-modal-full" style={{ ...S.modal, maxWidth: 950, width: "min(950px, 96vw)", display: "flex", flexDirection: "column", overflow: "hidden" }} onClick={e => e.stopPropagation()}>
+            <div style={{ ...S.modalHeader, flexShrink: 0, padding: "18px 22px" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                <div style={{ width: 42, height: 42, display: "grid", placeItems: "center", borderRadius: 12, background: "#eff6ff", color: "#1d4ed8" }}><i className="fa-solid fa-clock-rotate-left" /></div>
+                <div>
+                  <h3 style={{ ...S.modalTitle, fontSize: 19 }}>Historial de cambios</h3>
+                  <div style={{ marginTop: 3, fontSize: 13, color: "#64748b" }}>{historyTurno?.nombre || "—"} · Registro de movimientos del turno</div>
                 </div>
               </div>
-      
-              <button
-                type="button"
-                style={S.xBtn}
-                onClick={
-                  closeHistoryModal
-                }
-                aria-label="Cerrar"
-              >
-                ✕
-              </button>
+              <button type="button" style={S.xBtn} onClick={closeHistoryModal} aria-label="Cerrar">✕</button>
             </div>
-      
-            <div
-              style={S.modalBody}
-            >
-              {historyError ? (
-                <div
-                  style={{
-                    color: "#b91c1c",
-                    fontWeight: 800,
-                  }}
-                >
-                  {historyError}
-                </div>
-              ) : null}
-      
-              {historyLoading ? (
-                <div
-                  style={{
-                    color: "#475569",
-                    fontWeight: 700,
-                  }}
-                >
-                  Cargando historial...
-                </div>
-              ) : null}
-      
-              {!historyLoading &&
-              !historyError &&
-              historyItems.length ===
-                0 ? (
-                <div
-                  style={{
-                    color: "#64748b",
-                    fontWeight: 700,
-                  }}
-                >
-                  Este turno todavía no
-                  tiene movimientos
-                  registrados en el
-                  historial.
-                </div>
-              ) : null}
-      
-              {!historyLoading &&
-              historyItems.map(
-                (item) => {
-                  const actionInfo =
-                    historyActionInfo(
-                      item.action
-                    );
-      
-                  const changes =
-                    Object.entries(
-                      item.changes ||
-                        {}
-                    );
-      
-                  const snapshot =
-                    Object.entries(
-                      item.snapshot ||
-                        {}
-                    );
-      
-                  const fields =
-                    item.action ===
-                      "created" ||
-                    item.action ===
-                      "deleted"
-                      ? snapshot
-                      : changes;
-      
-                  return (
-                    <div
-                      key={item.id}
-                      style={{
-                        border:
-                          "1px solid #e2e8f0",
-                        borderRadius: 14,
-                        padding: 14,
-                        background:
-                          "#fff",
-                      }}
-                    >
-                      <div
-                        style={{
-                          display:
-                            "flex",
-                          alignItems:
-                            "center",
-                          justifyContent:
-                            "space-between",
-                          gap: 12,
-                          flexWrap:
-                            "wrap",
-                        }}
-                      >
-                        <span
-                          style={{
-                            display:
-                              "inline-flex",
-                            alignItems:
-                              "center",
-                            padding:
-                              "5px 9px",
-                            borderRadius:
-                              999,
-                            border:
-                              `1px solid ${actionInfo.border}`,
-                            background:
-                              actionInfo.background,
-                            color:
-                              actionInfo.color,
-                            fontSize: 12,
-                            fontWeight:
-                              900,
-                          }}
-                        >
-                          {
-                            actionInfo.label
-                          }
-                        </span>
-      
-                        <div
-                          style={{
-                            fontSize: 12,
-                            color:
-                              "#64748b",
-                            fontWeight:
-                              700,
-                          }}
-                        >
-                          {formatHistoryDateTime(
-                            item.created_at
-                          )}
-                        </div>
-                      </div>
-      
-                      <div
-                        style={{
-                          marginTop: 10,
-                          fontSize: 13,
-                          color:
-                            "#334155",
-                        }}
-                      >
-                        <b>
-                          Realizado por:
-                        </b>{" "}
-                        {item.actor?.name ||
-                          "Usuario no disponible"}
-      
-                        {item.actor?.email
-                          ? ` (${item.actor.email})`
-                          : ""}
-                      </div>
-      
-                      {fields.length >
-                      0 ? (
-                        <div
-                          style={{
-                            marginTop: 12,
-                            display:
-                              "flex",
-                            flexDirection:
-                              "column",
-                            gap: 8,
-                          }}
-                        >
-                          {fields.map(
-                            ([
-                              field,
-                              value,
-                            ]) => {
-                              const isChange =
-                                item.action ===
-                                "updated";
-      
-                              const before =
-                                isChange
-                                  ? value
-                                      ?.before
-                                  : null;
-      
-                              const after =
-                                isChange
-                                  ? value
-                                      ?.after
-                                  : value;
-      
-                              return (
-                                <div
-                                  key={
-                                    field
-                                  }
-                                  style={{
-                                    border:
-                                      "1px solid #f1f5f9",
-                                    borderRadius:
-                                      10,
-                                    padding:
-                                      "10px 12px",
-                                    background:
-                                      "#f8fafc",
-                                  }}
-                                >
-                                  <div
-                                    style={{
-                                      fontSize:
-                                        12,
-                                      fontWeight:
-                                        900,
-                                      color:
-                                        "#334155",
-                                      marginBottom:
-                                        6,
-                                    }}
-                                  >
-                                    {historyFieldLabel(
-                                      field
-                                    )}
+            <div style={{ overflowY: "auto", padding: "16px 22px 22px", background: "#f8fafc", flex: 1 }}>
+              {historyError && <div role="alert" style={{ padding: 14, background: "#fef2f2", color: "#b91c1c", borderRadius: 12 }}>{historyError}</div>}
+              {historyLoading && <div style={{ padding: 22, color: "#64748b" }}>Cargando movimientos…</div>}
+              {!historyLoading && !historyError && historyItems.length === 0 && <div style={{ padding: 24, textAlign: "center", color: "#64748b" }}>Este turno todavía no tiene movimientos registrados.</div>}
+              {!historyLoading && historyItems.length > 0 && (
+                <>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 15, flexWrap: "wrap" }}>
+                    <div style={{ fontSize: 13, color: "#475569" }}><strong>{historyItems.length}</strong> movimiento{historyItems.length === 1 ? "" : "s"} registrado{historyItems.length === 1 ? "" : "s"}</div>
+                    <div style={{ fontSize: 11, color: "#64748b" }}>Orden cronológico · Los horarios anteriores se conservan</div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                    {historyItems.map((item, ix) => {
+                      const wasRetirement = item.action === "updated" && item.changes?.nombre_historico?.after != null && item.changes?.nombre_historico?.before == null;
+                      const color = wasRetirement ? { label: "Retirado", color: "#9a3412", background: "#fff7ed", border: "#fdba74" } : historyActionInfo(item.action);
+                      const isCreated = item.action === "created" || item.action === "deleted";
+                      const values = isCreated ? (item.snapshot || {}) : (item.changes || {});
+                      const weeklyValue = values.horario_semanal;
+                      const rawWeek = isCreated ? parseHistoryWeek(weeklyValue) : null;
+                      const fields = Object.entries(values).filter(([key]) => key !== "horario_semanal");
+                      const isExpanded = historyExpanded[item.id] ?? (ix === historyItems.length - 1);
+                      return (
+                        <section key={item.id} style={{ background: "white", borderRadius: 15, border: "1px solid #e2e8f0", boxShadow: "0 2px 10px rgba(15,23,42,0.035)", overflow: "hidden" }}>
+                          <button type="button" onClick={() => setHistoryExpanded(prev => ({ ...prev, [item.id]: !isExpanded }))} aria-expanded={isExpanded}
+                            style={{ display: "flex", width: "100%", padding: "15px 17px", alignItems: "center", gap: 12, border: "none", background: "white", cursor: "pointer", textAlign: "left", flexWrap: "wrap" }}>
+                            <span style={{ display: "grid", placeItems: "center", width: 34, height: 34, borderRadius: 10, background: color.background, color: color.color, flexShrink: 0 }}>
+                              <i className={`fa-solid ${wasRetirement ? "fa-box-archive" : item.action === "created" ? "fa-plus" : item.action === "deleted" ? "fa-trash" : "fa-pen"}`} />
+                            </span>
+                            <span style={{ flex: 1, minWidth: 160 }}>
+                              <span style={{ display: "block", fontSize: 14, fontWeight: 900, color: "#0f172a" }}>{wasRetirement ? "Retiro del turno" : item.action === "created" ? "Creación del turno" : item.action === "deleted" ? "Eliminación del turno" : weeklyValue ? "Actualización de jornada semanal" : "Modificación de datos del turno"}</span>
+                              <span style={{ display: "block", fontSize: 11, marginTop: 3, color: "#64748b" }}>{formatHistoryDateTime(item.created_at)}</span>
+                            </span>
+                            <span style={{ border: `1px solid ${color.border}`, color: color.color, background: color.background, padding: "4px 9px", borderRadius: 999, fontSize: 11, fontWeight: 800 }}>{color.label}</span>
+                            <i className={`fa-solid ${isExpanded ? "fa-chevron-up" : "fa-chevron-down"}`} style={{ color: "#94a3b8", marginLeft: 4 }} />
+                          </button>
+                          {isExpanded && (
+                            <div style={{ padding: "0 17px 18px", borderTop: "1px solid #f1f5f9" }}>
+                              <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 7, margin: "13px 0 15px", fontSize: 12, color: "#475569" }}>
+                                <i className="fa-solid fa-user-pen" style={{ color: "#64748b" }} />
+                                <span><strong>Realizado por:</strong> {item.actor?.name || "Usuario no disponible"}</span>
+                                {item.actor?.email && <span style={{ color: "#64748b", overflowWrap: "anywhere" }}>({item.actor.email})</span>}
+                              </div>
+                              {fields.length > 0 && (
+                                <div style={{ marginBottom: 15 }}>
+                                  <div style={{ fontSize: 12, fontWeight: 900, color: "#334155", marginBottom: 9 }}>Datos {isCreated ? "registrados" : "modificados"}</div>
+                                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(195px,1fr))", gap: 8 }}>
+                                    {fields.map(([field, value]) => {
+                                      const before = isCreated ? null : value?.before;
+                                      const after = isCreated ? value : value?.after;
+                                      return (
+                                        <div key={field} style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 10, padding: "10px 12px", minWidth: 0 }}>
+                                          <div style={{ color: "#64748b", fontSize: 11, fontWeight: 800, marginBottom: 5 }}>{historyFieldLabel(field)}</div>
+                                          {!isCreated && <div style={{ color: "#64748b", fontSize: 12, overflowWrap: "anywhere" }}>{historyValue(field, before)} <i className="fa-solid fa-arrow-right" style={{ margin: "0 5px", fontSize: 10 }} /></div>}
+                                          <div style={{ color: isCreated ? "#0f172a" : "#166534", fontWeight: 800, fontSize: 13, overflowWrap: "anywhere" }}>{historyValue(field, after)}</div>
+                                        </div>
+                                      );
+                                    })}
                                   </div>
-      
-                                  {isChange ? (
-                                    <div
-                                      style={{
-                                        display:
-                                          "grid",
-                                        gridTemplateColumns:
-                                          "1fr 1fr",
-                                        gap: 10,
-                                      }}
-                                    >
-                                      <div>
-                                        <div
-                                          style={{
-                                            fontSize:
-                                              11,
-                                            color:
-                                              "#64748b",
-                                            fontWeight:
-                                              800,
-                                          }}
-                                        >
-                                          Antes
-                                        </div>
-      
-                                        <div
-                                          style={{
-                                            marginTop:
-                                              3,
-                                            fontWeight:
-                                              700,
-                                          }}
-                                        >
-                                          {historyValue(
-                                            field,
-                                            before
-                                          )}
-                                        </div>
-                                      </div>
-      
-                                      <div>
-                                        <div
-                                          style={{
-                                            fontSize:
-                                              11,
-                                            color:
-                                              "#64748b",
-                                            fontWeight:
-                                              800,
-                                          }}
-                                        >
-                                          Después
-                                        </div>
-      
-                                        <div
-                                          style={{
-                                            marginTop:
-                                              3,
-                                            fontWeight:
-                                              700,
-                                          }}
-                                        >
-                                          {historyValue(
-                                            field,
-                                            after
-                                          )}
-                                        </div>
-                                      </div>
-                                    </div>
-                                  ) : (
-                                    <div
-                                      style={{
-                                        fontWeight:
-                                          700,
-                                      }}
-                                    >
-                                      {historyValue(
-                                        field,
-                                        after
-                                      )}
-                                    </div>
-                                  )}
                                 </div>
-                              );
-                            }
+                              )}
+                              {weeklyValue && (
+                                <div>
+                                  <div style={{ fontSize: 12, fontWeight: 900, color: "#334155", marginBottom: 9 }}>Configuración semanal</div>
+                                  {isCreated && rawWeek ? (
+                                    <HistoryWeekTable week={rawWeek} />
+                                  ) : !isCreated ? (
+                                    <HistoryWeekChange value={weeklyValue} />
+                                  ) : <div style={{ color: "#64748b", fontSize: 12 }}>Esta versión antigua no incluye el detalle semanal estructurado.</div>}
+                                </div>
+                              )}
+                              {fields.length === 0 && !weeklyValue && <div style={{ color: "#64748b", fontSize: 12 }}>No hay detalle de cambios disponible para este movimiento.</div>}
+                            </div>
                           )}
-                        </div>
-                      ) : (
-                        <div
-                          style={{
-                            marginTop: 10,
-                            fontSize: 13,
-                            color:
-                              "#64748b",
-                          }}
-                        >
-                          Sin cambios de
-                          campos registrados.
-                        </div>
-                      )}
-                    </div>
-                  );
-                }
+                        </section>
+                      );
+                    })}
+                  </div>
+                </>
               )}
             </div>
-      
-            <div
-              style={S.modalFooter}
-            >
-              <Btn
-                type="button"
-                onClick={
-                  closeHistoryModal
-                }
-              >
-                Cerrar
-              </Btn>
-            </div>
+            <div style={{ ...S.modalFooter, flexShrink: 0, padding: "13px 20px" }}><Btn type="button" onClick={closeHistoryModal}>Cerrar</Btn></div>
           </div>
         </div>
       ) : null}
