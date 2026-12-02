@@ -8,9 +8,18 @@ use App\Models\FormHistory;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class AdminFormAssignmentsController extends Controller
 {
+    /**
+     * Roles permitidos para nuevas asignaciones de formularios.
+     */
+    private const ALLOWED_ASSIGNMENT_ROLES = [
+        'Supervisor_Seguridad',
+        'Formularios_Asistencia',
+    ];
+
     /**
      * Devuelve los IDs de usuarios asignados a un formulario.
      */
@@ -71,6 +80,10 @@ class AdminFormAssignmentsController extends Controller
 
     /**
      * Guarda o reemplaza las asignaciones de usuarios para un formulario.
+     *
+     * Solo permite nuevas asignaciones a usuarios con alguno de los
+     * roles autorizados, conservando las asignaciones existentes de
+     * usuarios que posteriormente hayan perdido dichos roles.
      */
     public function store(Request $request, Form $form)
     {
@@ -88,25 +101,85 @@ class AdminFormAssignmentsController extends Controller
         $authUser = $request->user();
 
         DB::transaction(function () use ($form, $userIds, $authUser) {
+
+            // Obtener las asignaciones actuales del formulario.
             $beforeIds = $form->assignedUsers()
                 ->pluck('users.id')
                 ->map(fn ($id) => (int) $id)
                 ->values()
                 ->all();
 
-            $form->assignedUsers()->sync($userIds);
+            // Obtener los usuarios que cuentan con al menos
+            // uno de los roles permitidos.
+            $eligibleIds = User::query()
+                ->whereIn(
+                    'id',
+                    array_unique(array_merge($beforeIds, $userIds))
+                )
+                ->whereHas('roles', function ($query) {
+                    $query->whereIn(
+                        'name',
+                        self::ALLOWED_ASSIGNMENT_ROLES
+                    );
+                })
+                ->pluck('id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
 
+            // Identificar únicamente las nuevas asignaciones.
+            $newIds = array_values(
+                array_diff($userIds, $beforeIds)
+            );
+
+            // Identificar nuevas asignaciones no permitidas.
+            $invalidIds = array_values(
+                array_diff($newIds, $eligibleIds)
+            );
+
+            // Impedir nuevas asignaciones a usuarios que no
+            // cuenten con alguno de los roles autorizados.
+            if (!empty($invalidIds)) {
+                throw ValidationException::withMessages([
+                    'user_ids' => [
+                        'Solo se pueden asignar usuarios con el rol Supervisor_Seguridad o Formularios_Asistencia.',
+                    ],
+                ]);
+            }
+
+            // Proteger las asignaciones existentes de usuarios
+            // que posteriormente hayan perdido los roles permitidos.
+            $protectedIds = array_values(
+                array_diff($beforeIds, $eligibleIds)
+            );
+
+            // Combinar las asignaciones solicitadas con las
+            // asignaciones existentes que deben conservarse.
+            $finalIds = array_values(array_unique(
+                array_merge($userIds, $protectedIds)
+            ));
+
+            // Guardar las asignaciones definitivas.
+            $form->assignedUsers()->sync($finalIds);
+
+            // Obtener las asignaciones después de guardar.
             $afterIds = $form->assignedUsers()
                 ->pluck('users.id')
                 ->map(fn ($id) => (int) $id)
                 ->values()
                 ->all();
 
-            $addedIds = array_values(array_diff($afterIds, $beforeIds));
-            $removedIds = array_values(array_diff($beforeIds, $afterIds));
+            // Identificar usuarios agregados y eliminados.
+            $addedIds = array_values(
+                array_diff($afterIds, $beforeIds)
+            );
+
+            $removedIds = array_values(
+                array_diff($beforeIds, $afterIds)
+            );
 
             $snapshot = $this->serializeFormSnapshot($form->fresh());
 
+            // Registrar las nuevas asignaciones en el historial.
             if (!empty($addedIds)) {
                 $this->createHistoryEntry(
                     formId: (int) $form->id,
@@ -119,6 +192,7 @@ class AdminFormAssignmentsController extends Controller
                 );
             }
 
+            // Registrar las desasignaciones en el historial.
             if (!empty($removedIds)) {
                 $this->createHistoryEntry(
                     formId: (int) $form->id,
@@ -139,7 +213,7 @@ class AdminFormAssignmentsController extends Controller
                 ->pluck('users.id')
                 ->map(fn ($id) => (int) $id)
                 ->values(),
-            'assignments_count' => count($userIds),
+            'assignments_count' => $form->assignedUsers()->count(),
         ]);
     }
 }

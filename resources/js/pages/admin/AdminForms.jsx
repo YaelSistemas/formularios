@@ -714,8 +714,22 @@ export default function AdminForms() {
         (id) => Number(id)
       );
   
-      // Actualizar la interfaz solamente si todo se descargó.
-      setUsers(uniqueUsers);
+      // Roles permitidos para las asignaciones de formularios.
+      const allowedRoles = [
+        "supervisor_seguridad",
+        "formularios_asistencia",
+      ];
+      
+      // Filtrar usuarios que tengan al menos uno de los roles permitidos.
+      const eligibleUsers = uniqueUsers.filter((user) =>
+        normalizeRoles(user).some((role) =>
+          allowedRoles.includes(String(role).trim().toLowerCase())
+        )
+      );
+      
+      // Actualizar la interfaz con los usuarios permitidos,
+      // conservando todas las asignaciones existentes.
+      setUsers(eligibleUsers);
       setSelectedUserIds(assignedIds);
   
     } catch (e) {
