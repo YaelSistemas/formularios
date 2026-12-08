@@ -375,32 +375,36 @@ class AsistenciasAdminController extends Controller
                 "A{$excelRow}"
             );
     
-            // Una segunda línea gris sólo en los horarios de Reprosisa.
+            // Fechas posteriores y segunda hora CDMX para Reprosisa.
+            $alturaFila = 0;
             foreach (['G' => 'entrada', 'H' => 'inicio_comida', 'I' => 'fin_comida', 'J' => 'salida'] as $col => $key) {
                 $cdmx = $row[$key . '_cdmx'] ?? null;
-                $fecha = $key === 'salida' ? ($row['salida_fecha'] ?? null) : null;
+                $fecha = $row[$key . '_fecha'] ?? null;
                 if ((!$cdmx && !$fecha) || ($row[$key] ?? '—') === '—') {
                     continue;
                 }
                 $rich = new \PhpOffice\PhpSpreadsheet\RichText\RichText();
                 $rich->createTextRun($row[$key]);
                 if ($fecha) {
-                    $dias = $row['salida_dias'] ?? 0;
+                    $dias = $row[$key . '_dias'] ?? 0;
                     $texto = $fecha . ($dias > 0 ? ' (+' . $dias . ($dias === 1 ? ' día)' : ' días)') : '');
                     $fechaRun = $rich->createTextRun("\n" . $texto);
                     $fechaRun->getFont()->setSize(9)->getColor()->setARGB('FF92400E');
                 }
                 if ($cdmx) {
-                    $fechaCdmx = $key === 'salida' ? ($row['salida_fecha_cdmx'] ?? null) : null;
+                    $fechaCdmx = $row[$key . '_fecha_cdmx'] ?? null;
                     $secondary = $rich->createTextRun("\n" . ($fechaCdmx ? $fechaCdmx . ' ' : '') . $cdmx . ' CDMX');
                     $secondary->getFont()->setSize(9)->getColor()->setARGB('FF64748B');
                 }
                 $cell = $sheet->getCell($col . $excelRow);
                 $cell->setValue($rich);
                 $sheet->getStyle($col . $excelRow)->getAlignment()->setWrapText(true);
-                $sheet->getRowDimension($excelRow)->setRowHeight($fecha && $cdmx ? 46 : 31);
+                $alturaFila = max($alturaFila, $fecha && $cdmx ? 46 : 31);
             }
 
+            if ($alturaFila > 0) {
+                $sheet->getRowDimension($excelRow)->setRowHeight($alturaFila);
+            }
             $excelRow++;
         }
     
@@ -3029,14 +3033,14 @@ class AsistenciasAdminController extends Controller
     }
 
     // Fechas civiles operativas; no se alteran los horarios guardados.
-    private function salidaPosteriorExportacion($registro): array
+    private function momentoPosteriorExportacion($registro, $momento, bool $esSalida = false): array
     {
         $info = ['fecha' => null, 'fecha_cdmx' => null, 'dias' => 0, 'aviso' => null];
-        if (!$registro->hora_entrada || !$registro->hora_salida) {
+        if (!$registro->hora_entrada || !$momento) {
             return $info;
         }
         $entrada = Carbon::parse($registro->hora_entrada, self::TIMEZONE);
-        $salida = Carbon::parse($registro->hora_salida, self::TIMEZONE);
+        $salida = Carbon::parse($momento, self::TIMEZONE);
         $reprosisa = mb_strtolower(trim((string) $registro->empresa_nombre_snapshot)) === 'reprosisa';
         $fechaCdmx = $salida->format('d/m/Y');
         if ($reprosisa) {
@@ -3051,6 +3055,9 @@ class AsistenciasAdminController extends Controller
             $info['fecha_cdmx'] = $fechaCdmx;
         }
         $info['dias'] = $dias;
+        if (!$esSalida) {
+            return $info;
+        }
         $inicio = substr((string) $registro->turno_hora_inicio_snapshot, 0, 5);
         $fin = substr((string) $registro->turno_hora_fin_snapshot, 0, 5);
         $horarioConocido = preg_match('/^\d{2}:\d{2}$/', $inicio) && preg_match('/^\d{2}:\d{2}$/', $fin);
@@ -3150,14 +3157,16 @@ class AsistenciasAdminController extends Controller
             ? max(0, $comidaAsignada - $comidaReal)
             : 0;
         $adicional = max(0, $trabajado - $requerido - $margenComida);
+        // La tolerancia de jornada también aplica al adicional mostrado.
+        $adicionalVisible = $nuevasReglas && $adicional < 3600 ? 0 : $adicional;
 
         $inicio = !empty($registro->hora_inicio_comida);
         $fin = !empty($registro->hora_fin_comida);
 
         return [
-            'segundos_adicionales' => $adicional,
-            'adicional' => $adicional > 0
-                ? '+' . $this->formatExportDuration($adicional)
+            'segundos_adicionales' => $adicionalVisible,
+            'adicional' => $adicionalVisible > 0
+                ? '+' . $this->formatExportDuration($adicionalVisible)
                 : '—',
             'comida_no_registrada' => $comidaAsignada > 0 && !$inicio && !$fin,
             'comida_incompleta' => $comidaAsignada > 0 && ($inicio xor $fin),
@@ -3315,6 +3324,8 @@ class AsistenciasAdminController extends Controller
     
                     'excedida' =>
                         'Excedida',
+                    'irregular' =>
+                        'Irregular',
                 ];
     
                 $metodoEntrada = [
@@ -3336,7 +3347,9 @@ class AsistenciasAdminController extends Controller
                     );
 
                 $indicadores = $this->getIndicadoresExportacion($registro);
-                $salidaPosterior = $this->salidaPosteriorExportacion($registro);
+                $salidaPosterior = $this->momentoPosteriorExportacion($registro, $registro->hora_salida, true);
+                $inicioComidaPosterior = $this->momentoPosteriorExportacion($registro, $registro->hora_inicio_comida);
+                $finComidaPosterior = $this->momentoPosteriorExportacion($registro, $registro->hora_fin_comida);
 
                 return [
                     'fecha' =>
@@ -3384,12 +3397,18 @@ class AsistenciasAdminController extends Controller
 
                     'inicio_comida_cdmx' =>
                         $this->formatExportCdmxTime($registro->hora_inicio_comida, $registro->empresa_nombre_snapshot),
+                    'inicio_comida_fecha' => $inicioComidaPosterior['fecha'],
+                    'inicio_comida_fecha_cdmx' => $inicioComidaPosterior['fecha_cdmx'],
+                    'inicio_comida_dias' => $inicioComidaPosterior['dias'],
     
                     'fin_comida' =>
                         $this->formatExportTime($registro->hora_fin_comida, $registro->empresa_nombre_snapshot),
 
                     'fin_comida_cdmx' =>
                         $this->formatExportCdmxTime($registro->hora_fin_comida, $registro->empresa_nombre_snapshot),
+                    'fin_comida_fecha' => $finComidaPosterior['fecha'],
+                    'fin_comida_fecha_cdmx' => $finComidaPosterior['fecha_cdmx'],
+                    'fin_comida_dias' => $finComidaPosterior['dias'],
     
                     'salida' =>
                         $this->formatExportTime($registro->hora_salida, $registro->empresa_nombre_snapshot),

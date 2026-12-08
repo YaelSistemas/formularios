@@ -1264,49 +1264,11 @@ class KioscoAsistenciasController extends Controller
         $ahora =
             now(self::TIMEZONE);
 
-        /*
-         * Si la comida continúa abierta,
-         * cerrarla automáticamente usando
-         * la misma hora de salida.
-         */
-        if (
-            $asistencia->hora_inicio_comida
-            && !$asistencia->hora_fin_comida
-        ) {
-            $inicioComidaRaw =
-                $asistencia->getRawOriginal(
-                    'hora_inicio_comida'
-                );
-
-            $inicioComida =
-                Carbon::parse(
-                    $inicioComidaRaw,
-                    self::TIMEZONE
-                );
-
-            $segundosComidaAuto =
-                (int) $inicioComida->diffInSeconds(
-                    $ahora,
-                    true
-                );
-
-            $asistencia->hora_fin_comida =
-                $ahora;
-
-            $asistencia->fin_comida_registrada_por_user_id =
-                $actor->id;
-
-            $asistencia->metodo_fin_comida =
-                'kiosco';
-
-            $asistencia->segundos_comida =
-                $segundosComidaAuto;
-
-            $asistencia->minutos_comida =
-                (int) floor(
-                    $segundosComidaAuto
-                    / 60
-                );
+        // La comida debe finalizarse explícitamente antes de registrar la salida.
+        if ($asistencia->hora_inicio_comida && !$asistencia->hora_fin_comida) {
+            return response()->json([
+                'message' => 'Debes terminar la comida antes de registrar la salida.',
+            ], 409);
         }
 
         $horaEntradaRaw =

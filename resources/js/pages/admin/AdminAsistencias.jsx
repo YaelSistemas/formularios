@@ -487,6 +487,7 @@ function formatEstadoJornada(value) {
     incompleta: "Incompleta",
     cumplida: "Cumplida",
     excedida: "Excedida",
+    irregular: "Irregular",
   };
 
   return map[value] || "—";
@@ -494,6 +495,11 @@ function formatEstadoJornada(value) {
 
 function JornadaBadge({ value }) {
   const map = {
+    irregular: {
+      background: "#fef2f2",
+      border: "#fecaca",
+      color: "#991b1b",
+    },
     cumplida: {
       background: "#ecfdf5",
       border: "#86efac",
@@ -4891,7 +4897,9 @@ export default function AdminAsistencias() {
                     .estado_jornada
                 )}
                 tone={
-                  detailItem
+                  detailItem.estado_jornada === "irregular"
+                    ? "danger"
+                    : detailItem
                     .estado_jornada ===
                   "cumplida"
                     ? "success"

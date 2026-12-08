@@ -250,4 +250,23 @@ class CalculadoraJornadaTest extends TestCase
             $resultado['estado_jornada']
         );
     }
+    public function test_comida_irregular_supera_el_doble(): void
+    {
+        foreach ([30, 45, 60, 90] as $minutos) {
+            $limite = $minutos * 120;
+            $normal = CalculadoraJornada::calcular(28800 + $limite, $limite, 8, false, $minutos);
+            $irregular = CalculadoraJornada::calcular(28801 + $limite, $limite + 1, 8, false, $minutos);
+            $this->assertSame('cumplida', $normal['estado_jornada']);
+            $this->assertSame('irregular', $irregular['estado_jornada']);
+            $this->assertSame(28800, $irregular['segundos_trabajados']);
+        }
+    }
+
+    public function test_comida_irregular_tiene_prioridad_y_respeta_historial(): void
+    {
+        $this->assertSame('irregular', CalculadoraJornada::calcular(32400, 7201, 8, false, 60)['estado_jornada']);
+        $this->assertSame('irregular', CalculadoraJornada::calcular(50000, 7201, 8, false, 60)['estado_jornada']);
+        $this->assertSame('cumplida', CalculadoraJornada::calcularParaFecha('2026-11-30', 36001, 7201, 8, false, 60)['estado_jornada']);
+        $this->assertSame('cumplida', CalculadoraJornada::calcular(32400, 3600, 8, false, 0)['estado_jornada']);
+    }
 }

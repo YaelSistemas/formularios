@@ -170,13 +170,31 @@
                     </td>
                     <td class="nowrap">
                         {{ $row['inicio_comida'] }}
+                        @if (!empty($row['inicio_comida_fecha']))
+                            <span class="hora-cdmx warning">{{ $row['inicio_comida_fecha'] }}</span>
+                            @if (($row['inicio_comida_dias'] ?? 0) > 0)
+                                <span class="hora-cdmx warning">+{{ $row['inicio_comida_dias'] }} {{ $row['inicio_comida_dias'] === 1 ? 'día' : 'días' }}</span>
+                            @endif
+                        @endif
                         @if (!empty($row['inicio_comida_cdmx']))
+                            @if (!empty($row['inicio_comida_fecha_cdmx']))
+                                <span class="hora-cdmx">{{ $row['inicio_comida_fecha_cdmx'] }}</span>
+                            @endif
                             <span class="hora-cdmx">{{ $row['inicio_comida_cdmx'] }}<span class="cdmx-label">CDMX</span></span>
                         @endif
                     </td>
                     <td class="nowrap">
                         {{ $row['fin_comida'] }}
+                        @if (!empty($row['fin_comida_fecha']))
+                            <span class="hora-cdmx warning">{{ $row['fin_comida_fecha'] }}</span>
+                            @if (($row['fin_comida_dias'] ?? 0) > 0)
+                                <span class="hora-cdmx warning">+{{ $row['fin_comida_dias'] }} {{ $row['fin_comida_dias'] === 1 ? 'día' : 'días' }}</span>
+                            @endif
+                        @endif
                         @if (!empty($row['fin_comida_cdmx']))
+                            @if (!empty($row['fin_comida_fecha_cdmx']))
+                                <span class="hora-cdmx">{{ $row['fin_comida_fecha_cdmx'] }}</span>
+                            @endif
                             <span class="hora-cdmx">{{ $row['fin_comida_cdmx'] }}<span class="cdmx-label">CDMX</span></span>
                         @endif
                     </td>

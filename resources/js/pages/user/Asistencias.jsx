@@ -459,6 +459,7 @@ function formatEstadoJornada(
     incompleta: "Incompleta",
     cumplida: "Cumplida",
     excedida: "Excedida",
+    irregular: "Irregular",
   };
 
   return (
@@ -598,7 +599,9 @@ function getEstadosAsistencia(item) {
     tone:
       !tieneSalida
         ? "neutral"
-        : item?.estado_jornada ===
+        : item?.estado_jornada === "irregular"
+          ? "danger"
+          : item?.estado_jornada ===
             "cumplida"
           ? "success"
           : item?.estado_jornada ===
@@ -2092,7 +2095,7 @@ export default function Asistencias() {
   }
 
   async function handleSalida(confirmado = false) {
-    if (!canCreate || saving) {
+    if (!canCreate || saving || comidaEnCurso) {
       return;
     }
 
@@ -2342,7 +2345,9 @@ export default function Asistencias() {
   ) {
     if (
       !canKiosco ||
-      kioscoSavingUserId
+      kioscoSavingUserId ||
+      (user?.asistencia_actual?.hora_inicio_comida &&
+        !user?.asistencia_actual?.hora_fin_comida)
     ) {
       return;
     }
@@ -2540,9 +2545,13 @@ export default function Asistencias() {
       ? "Sí, iniciar comida"
       : "Sí, terminar comida";
   const confirmacionOcupada = saving || entradaSaving || !!kioscoSavingUserId;
+  const confirmacionSalidaBloqueada = confirmacionEsSalida && (confirmacionEsKiosco
+    ? !!confirmacionAccion.user?.asistencia_actual?.hora_inicio_comida &&
+      !confirmacionAccion.user?.asistencia_actual?.hora_fin_comida
+    : comidaEnCurso);
 
   function aceptarConfirmacionAccion() {
-    if (!confirmacionAccion || confirmacionOcupada) return;
+    if (!confirmacionAccion || confirmacionOcupada || confirmacionSalidaBloqueada) return;
     const { tipo, user } = confirmacionAccion;
     setConfirmacionAccion(null);
     switch (tipo) {
@@ -3233,8 +3242,7 @@ export default function Asistencias() {
                   </button>
                 ) : null}
             
-                {tieneComida &&
-                comidaEnCurso ? (
+                {comidaEnCurso ? (
                   <button
                     type="button"
                     onClick={
@@ -3264,11 +3272,13 @@ export default function Asistencias() {
                   ref={salidaButtonRef}
                   type="button"
                   onClick={handleSalida}
-                  disabled={saving}
+                  disabled={saving || comidaEnCurso}
+                  title={comidaEnCurso ? "Termina la comida antes de registrar la salida" : undefined}
                   style={{
                     ...S.buttonExit,
-                    opacity:
-                      saving ? 0.6 : 1,
+                    background: comidaEnCurso ? "#94a3b8" : S.buttonExit.background,
+                    cursor: saving || comidaEnCurso ? "not-allowed" : "pointer",
+                    opacity: saving ? 0.6 : 1,
                   }}
                 >
                   <i
@@ -3603,14 +3613,27 @@ export default function Asistencias() {
                             const info = obtenerInfoComida(item);
                             const advertencia = info.noRegistrada || info.incompleta;
                             const empresa = item?.empresa_laboral?.nombre;
-                            const entrada = obtenerFechaHoraAsistencia(item.hora_entrada, empresa);
+                            if (item.hora_inicio_comida && item.hora_fin_comida) {
+                              return (
+                                <div style={{ display: "flex", justifyContent: "center", alignItems: "flex-start", gap: 3 }}>
+                                  <HoraAsistenciaConFecha value={item.hora_inicio_comida} horaEntrada={item.hora_entrada} empresaLaboral={empresa} />
+                                  <span>–</span>
+                                  <HoraAsistenciaConFecha value={item.hora_fin_comida} horaEntrada={item.hora_entrada} empresaLaboral={empresa} />
+                                </div>
+                              );
+                            }
+                            if (info.enCurso) {
+                              return (
+                                <div style={{ display: "flex", justifyContent: "center", alignItems: "flex-start", gap: 3 }}>
+                                  <HoraAsistenciaConFecha value={item.hora_inicio_comida} horaEntrada={item.hora_entrada} empresaLaboral={empresa} />
+                                  <span>– En curso</span>
+                                </div>
+                              );
+                            }
                             const comidasPosteriores = [
                               { label: "Inicio", value: item.hora_inicio_comida },
                               { label: "Fin", value: item.hora_fin_comida },
-                            ].filter(({ value }) => {
-                              const horario = obtenerFechaHoraAsistencia(value, empresa);
-                              return entrada && horario && horario.dia > entrada.dia;
-                            });
+                            ].filter(({ value }) => Boolean(value));
                             return (
                               <div style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 5 }}>
                               <span
@@ -4074,8 +4097,7 @@ export default function Asistencias() {
                               />
                             ) : null}
 
-                            {tieneComida &&
-                            comidaEnCurso ? (
+                            {comidaEnCurso ? (
                               <>
                                 <button
                                   type="button"
@@ -4114,8 +4136,9 @@ export default function Asistencias() {
                             <button
                               type="button"
                               disabled={
-                                trabajando
+                                trabajando || comidaEnCurso
                               }
+                              title={comidaEnCurso ? "Termina la comida antes de registrar la salida" : undefined}
                               onClick={() =>
                                 handleKioscoSalida(
                                   user
@@ -4123,6 +4146,8 @@ export default function Asistencias() {
                               }
                               style={{
                                 ...S.buttonExit,
+                                background: comidaEnCurso ? "#94a3b8" : S.buttonExit.background,
+                                cursor: trabajando || comidaEnCurso ? "not-allowed" : "pointer",
                                 width: "100%",
                                 marginTop: 14,
                                 opacity:
@@ -5791,20 +5816,10 @@ export default function Asistencias() {
                   {confirmacionEsKiosco
                     ? "Esta acción finalizará la jornada laboral del empleado."
                     : "Esta acción finalizará tu jornada laboral."}
-                  {((confirmacionEsKiosco
-                    ? !!confirmacionAccion.user?.asistencia_actual?.hora_inicio_comida &&
-                      !confirmacionAccion.user?.asistencia_actual?.hora_fin_comida
-                    : comidaEnCurso)) ? (
+                  {confirmacionSalidaBloqueada ? (
                     <div style={{ marginTop: 7 }}>
-                      {confirmacionEsKiosco
-                        ? "Si únicamente deseas terminar el tiempo de comida del empleado, presiona"
-                        : "Si únicamente deseas terminar tu comida, presiona"}
-                      <strong> Cancelar</strong> y utiliza el botón <strong>Terminar comida</strong>.
-                      <div style={{ marginTop: 7 }}>
-                        {confirmacionEsKiosco
-                          ? "El tiempo de comida del empleado sigue en curso. Si registras su salida, también se cerrará ese tiempo de comida."
-                          : "Tu tiempo de comida sigue en curso. Si registras la salida, también se cerrará ese tiempo de comida."}
-                      </div>
+                      Debes terminar la comida antes de registrar la salida.
+                      Presiona <strong>Cancelar</strong> y utiliza <strong>Terminar comida</strong>.
                     </div>
                   ) : null}
                 </>
@@ -5825,7 +5840,7 @@ export default function Asistencias() {
                   fontWeight: 800, cursor: "pointer" }}>
                 Cancelar
               </button>
-              <button type="button" disabled={confirmacionOcupada}
+              <button type="button" disabled={confirmacionOcupada || confirmacionSalidaBloqueada}
                 onClick={aceptarConfirmacionAccion}
                 style={{ minHeight: 44, padding: "10px 16px", borderRadius: 10,
                   border: "none", background: confirmacionEsSalida ? "#dc2626" : "#d97706",

@@ -92,7 +92,12 @@ final class CalculadoraJornada
         // El excedente comienza al alcanzar este límite.
         $limiteExcedido = $requerido + $margenComida + 3600;
 
-        if ($computable < $requerido) {
+        // Una comida superior al doble del tiempo asignado es irregular.
+        $limiteComidaIrregular = max(0, $minutosComidaPermitidos) * 120;
+
+        if ($limiteComidaIrregular > 0 && $comidaReal > $limiteComidaIrregular) {
+            $estado = 'irregular';
+        } elseif ($computable < $requerido) {
             $estado = 'incompleta';
         } elseif ($trabajoEfectivo >= $limiteExcedido) {
             $estado = 'excedida';
