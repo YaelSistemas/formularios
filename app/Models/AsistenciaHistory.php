@@ -11,6 +11,7 @@ class AsistenciaHistory extends Model
         'actor_user_id',
         'action',
         'changes',
+        'observaciones',
         'snapshot',
     ];
 

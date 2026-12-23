@@ -914,7 +914,10 @@ class AsistenciasAdminController extends Controller
                             'changes' =>
                                 $item->changes
                                     ?? [],
-    
+                            
+                            'observaciones' =>
+                                $item->observaciones,
+                            
                             'snapshot' =>
                                 $item->snapshot,
     
@@ -1151,7 +1154,10 @@ class AsistenciasAdminController extends Controller
                                             'changes' =>
                                                 $item->changes
                                                 ?? [],
-    
+                                            
+                                            'observaciones' =>
+                                                $item->observaciones,
+                                            
                                             'snapshot' =>
                                                 $item->snapshot,
     
@@ -1335,6 +1341,7 @@ class AsistenciasAdminController extends Controller
             'fecha_fin_comida' => ['nullable', 'date_format:Y-m-d'],
             'fecha_salida' => ['nullable', 'date_format:Y-m-d'],
             'confirmar_horarios_futuros' => ['sometimes', 'boolean'],
+            'observaciones' => ['nullable', 'string', 'max:2000'],
         ]);
     
         /*
@@ -1871,12 +1878,16 @@ class AsistenciasAdminController extends Controller
          * La actualización de la asistencia y
          * su auditoría forman una sola operación.
          */
+        $observaciones = trim($data['observaciones'] ?? '');
+        $observaciones = $observaciones !== '' ? $observaciones : null;
+        
         DB::transaction(
             function () use (
                 $asistencia,
                 $user,
                 $historyAfter,
-                $historyChanges
+                $historyChanges,
+                $observaciones
             ) {
                 $asistencia->save();
         
@@ -1888,16 +1899,19 @@ class AsistenciasAdminController extends Controller
                     AsistenciaHistory::create([
                         'asistencia_id' =>
                             $asistencia->id,
-        
+                
                         'actor_user_id' =>
                             $user?->id,
-        
+                
                         'action' =>
                             'updated',
-        
+                
                         'changes' =>
                             $historyChanges,
-        
+                
+                        'observaciones' =>
+                            $observaciones,
+                
                         'snapshot' =>
                             $historyAfter,
                     ]);

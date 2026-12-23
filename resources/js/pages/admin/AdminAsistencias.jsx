@@ -697,6 +697,7 @@ export default function AdminAsistencias() {
     hora_inicio_comida: "",
     hora_fin_comida: "",
     hora_salida: "",
+    observaciones: "",
   });
   
   const [
@@ -1202,6 +1203,7 @@ export default function AdminAsistencias() {
       hora_inicio_comida: momento(row.hora_inicio_comida),
       hora_fin_comida: momento(row.hora_fin_comida),
       hora_salida: momento(row.hora_salida),
+      observaciones: "",
     });
   }
 
@@ -1219,6 +1221,7 @@ export default function AdminAsistencias() {
       hora_inicio_comida: "",
       hora_fin_comida: "",
       hora_salida: "",
+      observaciones: "",
     });
   }
 
@@ -1508,6 +1511,7 @@ export default function AdminAsistencias() {
         body: JSON.stringify({
           confirmar_horarios_futuros: confirmado === true,
           fecha: String(editItem.fecha).slice(0, 10),
+          observaciones: editForm.observaciones.trim() || null,
 
           hora_entrada: editForm.hora_entrada.length === 5 ? `${editForm.hora_entrada}:00` : editForm.hora_entrada,
           hora_inicio_comida: editForm.hora_inicio_comida ? (editForm.hora_inicio_comida.length === 16 ? `${editForm.hora_inicio_comida.slice(11)}:00` : editForm.hora_inicio_comida.slice(11, 19)) : null,
@@ -1542,6 +1546,7 @@ export default function AdminAsistencias() {
         hora_inicio_comida: "",
         hora_fin_comida: "",
         hora_salida: "",
+        observaciones: "",
       });
   
       await load(
@@ -3798,6 +3803,46 @@ export default function AdminAsistencias() {
                             padding: 15,
                           }}
                         >
+                          {item.action === "updated" &&
+                          item.observaciones?.trim() ? (
+                            <div
+                              style={{
+                                marginBottom: 14,
+                                padding: "12px 14px",
+                                borderRadius: 10,
+                                border: "1px solid #e2e8f0",
+                                background: "#f8fafc",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: 900,
+                                  color: "#475569",
+                                  marginBottom: 6,
+                                }}
+                              >
+                                <i
+                                  className="fa-solid fa-comment"
+                                  style={{ marginRight: 7 }}
+                                />
+                                Observaciones
+                              </div>
+                        
+                              <div
+                                style={{
+                                  fontSize: 13,
+                                  color: "#334155",
+                                  lineHeight: 1.6,
+                                  whiteSpace: "pre-wrap",
+                                  overflowWrap: "anywhere",
+                                }}
+                              >
+                                {item.observaciones}
+                              </div>
+                            </div>
+                          ) : null}
+                        
                           {item.action ===
                           "updated" ? (
                             changes.length ? (
@@ -4295,8 +4340,57 @@ export default function AdminAsistencias() {
                   style={S.input}
                 />
               </div>
+            
             </div>
-      
+
+            <div style={{ marginTop: 18 }}>
+              <div style={S.label}>
+                Observaciones (opcional)
+              </div>
+
+              <textarea
+                value={editForm.observaciones}
+                onChange={(e) =>
+                  setEditField(
+                    "observaciones",
+                    e.target.value
+                  )
+                }
+                placeholder="Describe el motivo de la modificación..."
+                rows={3}
+                maxLength={2000}
+                disabled={editLoading}
+                style={{
+                  ...S.input,
+                  minHeight: 90,
+                  resize: "vertical",
+                  fontFamily: "inherit",
+                }}
+              />
+
+              <div
+                style={{
+                  ...S.muted,
+                  fontSize: 11,
+                  marginTop: 5,
+                }}
+              >
+                Las observaciones quedarán registradas en
+                el historial de esta edición.
+              </div>
+
+              <div
+                style={{
+                  fontSize: 11,
+                  color: "#64748b",
+                  textAlign: "right",
+                  marginTop: 4,
+                }}
+              >
+                {editForm.observaciones.length}/2000
+              </div>
+            </div>
+
             <div
               style={{
                 display: "flex",

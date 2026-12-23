@@ -11,6 +11,8 @@ import {
 } from "../../services/api";
 
 const TIME_ZONE = "America/Mexico_City";
+// Margen exclusivamente visual para el color y la alerta del contador de comida.
+const MARGEN_ALERTA_COMIDA_SEGUNDOS = 5 * 60;
 const CURRENT_USER_UPDATED_EVENT =
   "current-user-updated";
 
@@ -222,6 +224,13 @@ function obtenerFechaHoraAsistencia(value, empresaLaboral = null) {
     hora: `${p.hour}:${p.minute}:${p.second}`,
     dia: Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day)) / 86400000,
   };
+}
+
+function formatEntradaCompleta(value, empresaLaboral = null) {
+  const horario = obtenerFechaHoraAsistencia(value, empresaLaboral);
+  if (!horario) return "—";
+
+  return `${horario.fecha.split("-").reverse().join("/")} - ${horario.hora}`;
 }
 
 function avisoSalidaPosterior(item) {
@@ -767,6 +776,14 @@ function PillBadge({ value, tone = "neutral" }) {
   );
 }
 
+function esJornadaPendienteCierre(asistencia, ahoraMs) {
+  const inicioMs = asistencia?.hora_entrada
+    ? new Date(asistencia.hora_entrada).getTime()
+    : NaN;
+  return !!asistencia && Number.isFinite(inicioMs) &&
+    ahoraMs - inicioMs >= 24 * 60 * 60 * 1000;
+}
+
 // Contador visual del kiosco: no modifica los valores guardados.
 function ContadorComidaKiosco({ asistencia, minutosPermitidos, ahoraMs }) {
   if (!asistencia?.hora_inicio_comida) return null;
@@ -783,7 +800,7 @@ function ContadorComidaKiosco({ asistencia, minutosPermitidos, ahoraMs }) {
     ? Math.max(0, Number(asistencia.segundos_comida))
     : segundos;
   const limite = Math.max(0, Number(minutosPermitidos || 0) * 60);
-  const excedida = limite > 0 && segundosMostrados > limite;
+  const excedida = limite > 0 && segundosMostrados > limite + MARGEN_ALERTA_COMIDA_SEGUNDOS;
 
   return (
     <div
@@ -805,7 +822,7 @@ function ContadorComidaKiosco({ asistencia, minutosPermitidos, ahoraMs }) {
           {finalizada ? "Finalizada" : "En curso"}
         </span>
       </div>
-      <div style={{ marginTop: 8, fontSize: "clamp(24px, 5vw, 34px)", lineHeight: 1.2, fontWeight: 900, fontVariantNumeric: "tabular-nums", color: excedida ? "#b91c1c" : "#c2410c" }}>
+      <div style={{ marginTop: 8, fontSize: finalizada ? 24 : "clamp(24px, 5vw, 34px)", lineHeight: 1.2, fontWeight: 900, fontVariantNumeric: "tabular-nums", color: excedida ? "#b91c1c" : "#c2410c" }}>
         {formatSeconds(segundosMostrados)}
       </div>
       {excedida ? (
@@ -1076,15 +1093,13 @@ export default function Asistencias() {
   }, []);
 
   useEffect(() => {
-    const kioscoConComidaAbierta = activeView === "kiosco" &&
-      kioscoUsuarios.some((usuario) =>
-        usuario?.asistencia_actual?.hora_inicio_comida &&
-        !usuario?.asistencia_actual?.hora_fin_comida
-      );
-    if (!actual && !kioscoConComidaAbierta) {
+    const kioscoConJornadaAbierta = activeView === "kiosco" &&
+      kioscoUsuarios.some((usuario) => !!usuario?.asistencia_actual);
+    if (!actual && !kioscoConJornadaAbierta) {
       return undefined;
     }
 
+    setTick(Date.now());
     const timer = window.setInterval(
       () => {
         setTick(Date.now());
@@ -2391,7 +2406,9 @@ export default function Asistencias() {
     }
   }
 
-  // tick también actualiza el contador de comida mientras esté en curso.
+  // tick también actualiza los contadores y avisos de jornadas abiertas.
+
+  const jornadaPendienteCierre = esJornadaPendienteCierre(actual, tick);
 
   const minutosComidaTurno =
     Number(
@@ -2427,7 +2444,7 @@ export default function Asistencias() {
   const comidaExcedida =
     comidaIniciada &&
     segundosComidaPermitidos > 0 &&
-    segundosComidaEnPantalla > segundosComidaPermitidos;
+    segundosComidaEnPantalla > segundosComidaPermitidos + MARGEN_ALERTA_COMIDA_SEGUNDOS;
   
   // La tarjeta de comida se alinea siempre con el borde derecho de
   // "Registrar salida", sin modificar el ancho de ninguno de los botones.
@@ -2436,7 +2453,7 @@ export default function Asistencias() {
   const [anchoTarjetaComida, setAnchoTarjetaComida] = useState(null);
 
   useEffect(() => {
-    if (!actual || !comidaIniciada || !canCreate) return undefined;
+    if (!actual || !canCreate) return undefined;
 
     const fila = botonesJornadaRef.current;
     const salida = salidaButtonRef.current;
@@ -2466,7 +2483,14 @@ export default function Asistencias() {
       window.removeEventListener("resize", medir);
       observador?.disconnect();
     };
-  }, [actual?.id, comidaIniciada, comidaEnCurso, canCreate]);
+  }, [
+    actual?.id,
+    tieneComida,
+    comidaIniciada,
+    comidaEnCurso,
+    canCreate,
+    activeView,
+  ]);
 
   const detalleEstados =
     detailItem
@@ -3122,16 +3146,26 @@ export default function Asistencias() {
         ) : actual ? (
           <>
             <span
-              style={S.statusActive}
+              style={{
+                ...S.statusActive,
+                ...(jornadaPendienteCierre ? {
+                  background: "#fff7ed",
+                  border: "1px solid #fdba74",
+                  color: "#c2410c",
+                } : {}),
+              }}
             >
               <span>●</span>
-              Jornada en curso
+              {jornadaPendienteCierre
+                ? "Jornada pendiente de cierre"
+                : "Jornada en curso"}
             </span>
 
-            <div style={S.timeBig}>
-              {formatDuration(
-                actual.hora_entrada
-              )}
+            <div style={{
+              ...S.timeBig,
+              ...(jornadaPendienteCierre ? { color: "#ea580c" } : {}),
+            }}>
+              {formatDuration(actual.hora_entrada)}
             </div>
 
             <div
@@ -3142,9 +3176,40 @@ export default function Asistencias() {
               }}
             >
               <b>Entrada:</b>{" "}
-              {formatTime(
-                actual.hora_entrada, actual?.empresa_laboral?.nombre)}
+              {formatEntradaCompleta(actual.hora_entrada, actual?.empresa_laboral?.nombre)}
             </div>
+
+            {jornadaPendienteCierre ? (
+              <div role="status" style={{
+                marginTop: 16,
+                width: canCreate ? anchoTarjetaComida ?? "100%" : "100%",
+                maxWidth: "100%",
+                boxSizing: "border-box",
+                overflowWrap: "anywhere",
+                padding: "14px 16px",
+                borderRadius: 12,
+                border: "1px solid #fdba74",
+                background: "#fff7ed",
+                color: "#9a3412",
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 12,
+              }}>
+                <i className="fa-solid fa-triangle-exclamation" style={{
+                  fontSize: 20, marginTop: 2, color: "#c2410c",
+                }} />
+                <div>
+                  <div style={{ fontWeight: 900, fontSize: 14, marginBottom: 5 }}>
+                    ¡Atención! Tienes una jornada pendiente de cierre.
+                  </div>
+                  <div style={{ fontSize: 13, lineHeight: 1.6 }}>
+                    Tu jornada inició el{" "}
+                    <b>{formatEntradaCompleta(actual.hora_entrada, actual?.empresa_laboral?.nombre)}</b>
+                    {" "}y lleva 24 horas o más abierta. Verifica si olvidaste registrar tu salida.
+                  </div>
+                </div>
+              </div>
+            ) : null}
 
             {tieneComida && comidaIniciada ? (
               <div
@@ -3888,6 +3953,8 @@ export default function Asistencias() {
                   const asistenciaActual =
                     user.asistencia_actual;
                   
+                  const jornadaPendienteCierreKiosco = esJornadaPendienteCierre(asistenciaActual, tick);
+
                   const asistenciaHoy =
                     user.asistencia_hoy;
                   
@@ -4030,13 +4097,23 @@ export default function Asistencias() {
                         {tieneAsistencia ? (
                           <>
                             <span
-                              style={
-                                S.statusActive
-                              }
+                              style={{
+                                ...S.statusActive,
+                                ...(jornadaPendienteCierreKiosco ? {
+                                  background: "#fff7ed",
+                                  border: "1px solid #fdba74",
+                                  color: "#c2410c",
+                                } : {}),
+                              }}
                             >
                               <span>●</span>
-                              Jornada en curso
+                              {jornadaPendienteCierreKiosco ? "Jornada pendiente de cierre" : "Jornada en curso"}
                             </span>
+                            <div style={{ marginTop: 8, fontSize: 24, fontWeight: 900,
+                              fontVariantNumeric: "tabular-nums",
+                              color: jornadaPendienteCierreKiosco ? "#ea580c" : "#0f172a" }}>
+                              {formatDuration(asistenciaActual.hora_entrada, tick)}
+                            </div>
       
                             <div
                               style={{
@@ -4048,11 +4125,29 @@ export default function Asistencias() {
                               <b>
                                 Entrada:
                               </b>{" "}
-                              {formatTime(
-                                user
-                                  .asistencia_actual
-                                  .hora_entrada, user?.asistencia_actual?.empresa_laboral?.nombre)}
+                              {formatEntradaCompleta(asistenciaActual.hora_entrada, asistenciaActual?.empresa_laboral?.nombre)}
                             </div>
+                            {jornadaPendienteCierreKiosco ? (
+                              <div role="status" style={{
+                                marginTop: 12, width: "100%", maxWidth: "100%",
+                                boxSizing: "border-box", overflowWrap: "anywhere",
+                                padding: "14px 16px", borderRadius: 12,
+                                border: "1px solid #fdba74", background: "#fff7ed",
+                                color: "#9a3412", display: "flex", alignItems: "flex-start", gap: 12,
+                              }}>
+                                <i className="fa-solid fa-triangle-exclamation" style={{ fontSize: 20, marginTop: 2, color: "#c2410c" }} />
+                                <div>
+                                  <div style={{ fontWeight: 900, fontSize: 14, marginBottom: 5 }}>
+                                    ¡Atención! Jornada pendiente de cierre.
+                                  </div>
+                                  <div style={{ fontSize: 13, lineHeight: 1.6 }}>
+                                    La jornada inició el{" "}
+                                    <b>{formatEntradaCompleta(asistenciaActual.hora_entrada, asistenciaActual?.empresa_laboral?.nombre)}</b>
+                                    {" "}y lleva 24 horas o más abierta. Verifica si el empleado olvidó registrar su salida.
+                                  </div>
+                                </div>
+                              </div>
+                            ) : null}
 
                             {tieneComida &&
                             !comidaIniciada ? (
